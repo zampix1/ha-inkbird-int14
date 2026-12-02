@@ -82,6 +82,16 @@ unavailable rather than being guessed.
 
 ## Local Controls And Services
 
+The INT-14-BW **Probe Target High Command** controls use Home Assistant's
+temperature unit by default. Choose Celsius or Fahrenheit in each entity's
+settings if you want to override it. This does not change the station's display
+unit or adjust any existing target.
+
+For these entities, `number.set_value` takes the entity's current unit. If an
+automation previously sent Fahrenheit, update its value for Celsius or set the
+entity to Fahrenheit explicitly. The direct `inkbird_int14.set_target` action
+still takes its protocol values in tenths of a degree Fahrenheit.
+
 INT-14-BW has validated local operations for unit, display light, target
 temperature, pre-alarm, timer/reset and calibration. Supported writes use
 Tuya LAN when configured and can fall back to BLE when the selected

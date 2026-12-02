@@ -2,7 +2,12 @@
 
 ## Unreleased - 0.2.12 Development
 
-- The development branch retains the pending INT-12-BW and INT-11I-B BLE work. It is not included in stable v0.2.11, which is built from the v0.2.10 thermometer runtime.
+- The development branch retains the pending INT-12-BW and INT-11I-B BLE work. It is not included in this stable release.
+
+## 0.2.12
+
+- Fix the four INT-14-BW Target High controls being stuck in Fahrenheit ([#12](https://github.com/zampix1/ha-inkbird-int14/issues/12)). They now follow the Home Assistant temperature unit or an entity-level override. The thermometer command format and entity IDs are unchanged.
+- Automations using `number.set_value` on these controls must pass the value in the entity's configured unit. Use an explicit Fahrenheit override to keep an existing Fahrenheit automation unchanged.
 
 ## 0.2.11 - Cook Control 1.2.0
 
