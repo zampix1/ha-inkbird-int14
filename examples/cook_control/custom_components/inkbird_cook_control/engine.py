@@ -7,6 +7,29 @@ from uuid import uuid4
 FRESH_SECONDS = 120
 READY_SECONDS = 30
 SAMPLE_SECONDS = 30
+DEFAULT_HOURS = 24
+
+
+def duration_hours(value):
+    hours = number(value)
+    if isinstance(value, bool) or hours is None or not 1 <= hours <= 48:
+        raise ValueError("Duration must be between 1 and 48 hours")
+    return hours
+
+
+def channel_defaults(name, generation=0):
+    return {
+        "name": name,
+        "target": 0,
+        "armed": False,
+        "generation": generation,
+        "alerted": None,
+        "snooze": None,
+        "rest": None,
+        "rest_auto": False,
+        "rest_minutes": None,
+        "stall": {"enabled": None, "minutes": 45, "rate": 1, "min_temp": 40},
+    }
 
 
 def number(value):
@@ -22,6 +45,15 @@ def fresh(reading, now):
     return epoch is not None and -60 <= now - epoch <= FRESH_SECONDS and number(reading.get("temperature")) is not None
 
 
+def food_or_phase(device, channel, name):
+    layout_name = next(c["name"] for c in device["layout"] if c["id"] == channel)
+    generic = {layout_name.casefold(), f"sonda {channel}", f"probe {channel}"}
+    if device["model"] == "iht2pb":
+        position = int(channel) - 1
+        generic.update({"punta integrata"} if not position else {f"esterna {position}", f"sonda esterna {position}"})
+    return "" if name.strip().casefold() in generic else name.strip()
+
+
 class Engine:
     """All mutations are serialized by the HA adapter; timestamps are UTC epochs."""
 
@@ -33,11 +65,97 @@ class Engine:
         self.stall_tracking = {}
         self.options = {}
         self.data.setdefault("outbox", {})
-        self.data.setdefault("preset", {"name": "Custom", "target": 60})
         for event in self.data["outbox"].values():
             for output in event["outputs"].values():
                 if output["state"] == "sending":
                     output.update(state="unknown", error="Interrupted during delivery; retry manually")
+
+    def preset_library(self):
+        """Build the initial collection only after the adapter has read legacy helpers."""
+        if "presets" in self.data:
+            return self.data["presets"]
+        rows = [
+            {"id": f"food-{slug}", "name": name, "target": target, "profile": "food", "builtin": True}
+            for slug, name, target in (
+                ("brisket", "Beef Brisket", 93),
+                ("chicken", "Chicken", 74),
+                ("steak", "Medium Steak", 57),
+                ("ribs", "Pork Ribs", 90),
+                ("salmon", "Salmon", 52),
+            )
+        ]
+        for profile, name in (
+            ("cold_smoke", "Affumicatura a freddo"),
+            ("hot_smoke", "Affumicatura a caldo"),
+            ("chamber", "Camera di cottura"),
+        ):
+            rows.append(
+                {
+                    "id": f"process-{profile}",
+                    "name": name,
+                    "target": 0,
+                    "profile": profile,
+                    "builtin": True,
+                    "band": {"source": "ambient", "low": None, "high": None, "delay": 2, "margin": 1},
+                }
+            )
+        legacy = self.data.get("preset") or {}
+        target = number(legacy.get("target"))
+        name = legacy.get("name")
+        if isinstance(name, str) and name.strip() and target is not None and 0 < target <= 350:
+            rows.append({"id": "legacy-custom", "name": name.strip(), "target": target, "profile": "food", "builtin": False})
+        return rows
+
+    def initialize_presets(self):
+        self.data["presets"] = self.preset_library()
+
+    def change_preset(self, action, payload):
+        rows = self.preset_library()
+        pid = payload.get("id")
+        existing = next((p for p in rows if p["id"] == pid), None)
+        if (pid is not None or action not in {"preset", "preset_save"}) and existing is None:
+            raise ValueError("Unknown preset")
+        if existing and existing.get("builtin") and action != "preset_duplicate":
+            raise ValueError("Duplicate the built-in preset to make a personal version")
+        if existing and existing.get("deleted") and action != "preset_restore":
+            raise ValueError("Restore the deleted preset first")
+        if action in {"preset_delete", "preset_restore"}:
+            existing["deleted"] = action == "preset_delete"
+        elif action == "preset_duplicate":
+            copy_name = payload.get("name", existing["name"][:93] + " (copy)")
+            if not isinstance(copy_name, str) or not 1 <= len(copy_name.strip()) <= 100:
+                raise ValueError("Enter a preset name of 1 to 100 characters")
+            rows.append({**deepcopy(existing), "id": uuid4().hex, "name": copy_name.strip(), "builtin": False, "deleted": False})
+        elif action in {"preset", "preset_save"}:
+            name, profile = payload.get("name"), payload.get("profile", "food")
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+                raise ValueError("Enter a preset name of 1 to 100 characters")
+            record = {"id": pid or uuid4().hex, "name": name.strip(), "profile": profile, "builtin": False, "deleted": False}
+            if profile == "food":
+                target = number(payload.get("target"))
+                if isinstance(payload.get("target"), bool) or target is None or not 0 < target <= 350 or payload.get("band") is not None:
+                    raise ValueError("Enter a food target above 0 and up to 350 C")
+                record["target"] = target
+            elif profile in ("cold_smoke", "hot_smoke", "chamber"):
+                rule = payload.get("band")
+                if (
+                    not isinstance(rule, dict)
+                    or not isinstance(rule.get("source"), str)
+                    or any(isinstance(rule.get(field), bool) for field in ("high", "low", "delay", "margin"))
+                ):
+                    raise ValueError("Invalid process band")
+                record.update(target=0, band=self.validate_band(rule))
+            else:
+                raise ValueError("Unknown preset profile")
+            if existing is None:
+                rows.append(record)
+            else:
+                rows[rows.index(existing)] = record
+            if action == "preset":  # Cached single-slot clients can still save without erasing any personal recipe.
+                self.data["preset"] = {"name": record["name"], "target": record["target"]}
+        else:
+            raise ValueError("Unknown preset action")
+        self.data["presets"] = rows
 
     def discover(self, descriptors):
         for descriptor in descriptors:
@@ -50,33 +168,28 @@ class Engine:
             for channel in descriptor["layout"]:
                 device["channels"].setdefault(
                     channel["id"],
-                    {
-                        "name": channel["name"],
-                        "target": 0,
-                        "armed": False,
-                        "generation": 0,
-                        "alerted": None,
-                        "snooze": None,
-                        "rest": None,
-                    },
+                    channel_defaults(channel["name"]),
                 )
                 config = device["channels"][channel["id"]]
                 config.setdefault("rest_auto", True)
                 config.setdefault("rest_minutes", None)
                 config.setdefault("stall", {"enabled": None, "minutes": 45, "rate": 1, "min_temp": 40})
 
-    def start(self, key, now, name=""):
+    def start(self, key, now, name="", hours=DEFAULT_HOURS):
         device = self.data["devices"][key]
         if device["session"]:
             return device["session"]
         sid = uuid4().hex
+        deadline = now + duration_hours(hours) * 3600
         row = {
             "id": sid,
             "device_id": key,
             "device_name": device["alias"],
             "model": device["model"],
             "name": str(name).strip()[:100] or device["alias"],
+            "named": bool(str(name).strip()),
             "started": now,
+            "expires": deadline,
             "ended": None,
             "layout": [{**deepcopy(channel), "name": device["channels"][channel["id"]]["name"]} for channel in device["layout"]],
             "sample_count": 0,
@@ -94,12 +207,24 @@ class Engine:
         if sid and sid in self.histories:
             self.histories[sid]["events"].append({"at": now, "kind": kind, **details})
 
-    def configure(self, key, channel, patch, now):
+    def configure(self, key, channel, patch, now, cook_name="", hours=DEFAULT_HOURS, new_dish=False):
         device = self.data["devices"][key]
         config = device["channels"][channel]
-        if set(patch) - {"name", "target", "armed", "rest_auto", "rest_minutes", "stall"}:
+        hours = duration_hours(hours)
+        if not isinstance(patch, dict) or not isinstance(cook_name, str) or len(cook_name.strip()) > 100:
+            raise ValueError("Invalid cook settings or name")
+        if new_dish:
+            if config.get("started") is not None or config["armed"]:
+                raise ValueError("Probe already assigned to an active dish")
+            label = next(item["name"] for item in device["layout"] if item["id"] == channel)
+            config = channel_defaults(label, config["generation"] + 1)
+        if set(patch) - {"name", "target", "armed", "rest_auto", "rest_minutes", "stall", "band"}:
             raise ValueError("Unknown channel setting")
         updated = dict(patch)
+        if "band" in patch and patch["band"] is not None:
+            updated["band"] = self.validate_band(patch["band"])
+            if updated["band"]["source"] == "ambient" and device["model"] != "int14_bw":
+                raise ValueError("Select the dedicated probe as chamber sensor")
         if "target" in patch:
             value = number(patch["target"])
             if value is None or not 0 <= value <= 350:
@@ -131,42 +256,110 @@ class Engine:
                     raise ValueError(f"Invalid stall {field}")
                 rule[field] = value
             updated["stall"] = rule
-        if updated.get("armed", config["armed"]) and updated.get("target", config["target"]) <= 0:
+        if (
+            updated.get("armed", config["armed"])
+            and not updated.get("band", config.get("band"))
+            and updated.get("target", config["target"]) <= 0
+        ):
             raise ValueError("Set a target before enabling an alert")
-        if all(config.get(k) == v for k, v in updated.items()):
+        if not new_dish and all(config.get(k) == v for k, v in updated.items()):
             return
-        if updated.get("armed") and not device["session"]:
-            self.start(key, now)
+        if new_dish:
+            device["channels"][channel] = config
+        if (new_dish or updated.get("armed")) and not device["session"]:
+            self.start(key, now, cook_name, hours)
+        changed = {k for k, v in updated.items() if config.get(k) != v}
         config.update(updated)
-        if set(updated) & {"name", "target", "armed"}:
+        if (new_dish or updated.get("armed")) and config.get("started") is None:
+            config.update(started=now, expires=now + hours * 3600)
+            if cook_name.strip():
+                config["cook_name"] = cook_name.strip()
+            summary = self.data["index"][device["session"]]
+            summary["expires"] = max(summary.get("expires", 0), config["expires"])
+            self.histories[summary["id"]]["summary"] = deepcopy(summary)
+        if changed & {"target", "armed", "band"}:
             config.update(generation=config["generation"] + 1, alerted=None, snooze=None, rest=None)
             self.pending.pop((key, channel), None)
             self.cancel_deliveries(key, channel)
-        if set(updated) & {"name", "target", "armed", "stall"}:
+        if changed & {"target", "armed", "stall", "band"}:
             self.stall_tracking.pop((key, channel), None)
-        if "stall" in updated:
+            config.pop("band_state", None)
+            self.pending.pop((key, channel, "band"), None)
+        if "stall" in changed:
             config["stall_alerted"] = None
             self.cancel_deliveries(key, channel, "stall")
         if updated.get("rest_minutes") == 0 or (updated.get("rest_auto") is False and config.get("rest_source") == "auto"):
             config["rest"] = None
         self.event(key, now, "settings", channel=channel, settings=deepcopy(config))
-        if "name" in updated and device["session"]:
+        if device["session"]:
             summary = self.data["index"][device["session"]]
-            next(c for c in summary["layout"] if c["id"] == channel)["name"] = config["name"]
+            touched = summary.setdefault("configured_channels", [])
+            if channel not in touched:
+                touched.append(channel)
+            if "name" in updated:
+                next(c for c in summary["layout"] if c["id"] == channel)["name"] = config["name"]
             self.histories[device["session"]]["summary"] = deepcopy(summary)
 
-    def finish(self, key, now):
+    @staticmethod
+    def validate_band(rule):
+        if not isinstance(rule, dict) or rule.get("source") not in {"ambient", "temperature"}:
+            raise ValueError("Select an ambient sensor or a dedicated probe")
+        lo, hi = number(rule.get("low")), number(rule.get("high"))
+        delay, margin = number(rule.get("delay", 2)), number(rule.get("margin", 1))
+        if hi is None or not -50 < hi <= 350 or (rule.get("low") is not None and (lo is None or not -50 <= lo < hi)):
+            raise ValueError("Invalid temperature limits")
+        if delay is None or not 0 <= delay <= 60 or margin is None or not 0 < margin <= 10 or (lo is not None and 2 * margin >= hi - lo):
+            raise ValueError("Invalid delay or hysteresis")
+        return dict(low=lo, high=hi, delay=delay, margin=margin, source=rule["source"])
+
+    def close_dish(self, key, channel, now, reason="finished", close_last=True):
+        device = self.data["devices"][key]
+        sid = device["session"]
+        c = device["channels"][channel]
+        if not sid or not (c.get("started") is not None or c["armed"]):
+            raise ValueError("No active dish")
+        row = self.data["index"][sid]
+        dish = {
+            "name": c["name"],
+            "cook_name": c.get("cook_name", row["name"]),
+            "channel": channel,
+            "started": c.get("started", row["started"]),
+            "ended": now,
+            "outcome": reason,
+            "target": c["target"],
+            "band": deepcopy(c.get("band")),
+        }
+        row.setdefault("dishes", []).append(dish)
+        self.event(key, now, "dish_" + reason, **dish)
+        self.reset_channel(key, channel)
+        self.histories[sid]["summary"] = deepcopy(row)
+        if close_last and not any(x.get("started") is not None or x["armed"] for x in device["channels"].values()):
+            self.finish(key, now, reason)
+
+    def reset_channel(self, key, channel):
+        d = self.data["devices"][key]
+        c = d["channels"][channel]
+        label = next(item["name"] for item in d["layout"] if item["id"] == channel)
+        d["channels"][channel] = channel_defaults(label, c["generation"] + 1)
+        self.stall_tracking.pop((key, channel), None)
+        for token in ((key, channel), (key, channel, "band")):
+            self.pending.pop(token, None)
+        self.cancel_deliveries(key, channel)
+
+    def finish(self, key, now, reason="finished"):
         device = self.data["devices"][key]
         sid = device["session"]
         if not sid:
             return None
-        self.event(key, now, "finished")
+        self.event(key, now, reason)
         for channel, config in device["channels"].items():
-            config.update(armed=False, snooze=None, rest=None)
-            self.pending.pop((key, channel), None)
-            self.pending.pop((key, channel, "stall"), None)
-            self.stall_tracking.pop((key, channel), None)
-            self.cancel_deliveries(key, channel)
+            if config.get("started") is not None or config["armed"]:
+                self.close_dish(key, channel, now, reason, False)
+            elif channel in self.data["index"][sid].get("configured_channels", []) and not any(
+                d["channel"] == channel for d in self.data["index"][sid].get("dishes", [])
+            ):
+                self.reset_channel(key, channel)
+        self.data["index"][sid]["outcome"] = reason
         self.data["index"][sid]["ended"] = now
         self.histories[sid]["summary"] = deepcopy(self.data["index"][sid])
         device["session"] = None
@@ -176,7 +369,9 @@ class Engine:
         config = self.data["devices"][key]["channels"][channel]
         if kind == "dismiss":
             config.update(snooze=None, rest=None)
-        elif kind in {"snooze", "rest"} and config["armed"] and config["alerted"] == config["generation"]:
+        elif (kind == "snooze" and config["armed"] and config["alerted"] == config["generation"]) or (
+            kind == "rest" and self.data["devices"][key]["session"] and config.get("started") is not None and not config.get("band")
+        ):
             value = number(minutes)
             if value is None or not 0 <= value <= 1440:
                 raise ValueError("Reminder must be between 0 and 1440 minutes")
@@ -189,6 +384,63 @@ class Engine:
             raise ValueError("Reach the target before setting a reminder")
         self.event(key, now, kind, channel=channel)
 
+    def advance_deadlines(self, key, device, sid, now, notices):
+        changed = False
+        summary = self.data["index"][sid]
+        if "expires" not in summary:
+            summary["expires"] = now + DEFAULT_HOURS * 3600
+            changed = True
+        for cid, c in sorted(device["channels"].items(), key=lambda item: item[1].get("expires", float("inf"))):
+            if c["armed"] and "started" not in c:
+                c.update(started=summary["started"], expires=summary["expires"])
+                changed = True
+            if c.get("expires") and now >= c["expires"]:
+                self.close_dish(key, cid, c["expires"], "expired")
+                changed = True
+            elif c.get("expires") and now >= c["expires"] - 900 and not c.get("expiry_warned"):
+                c["expiry_warned"] = True
+                if c["armed"]:
+                    notice = dict(
+                        device_id=key,
+                        device_name=device["alias"],
+                        channel=cid,
+                        name=c["name"],
+                        session=sid,
+                        generation=c["generation"],
+                        kind="expiry",
+                        temperature=None,
+                    )
+                    notices.append(notice)
+                    self.event(key, now, "alert", channel=cid, notice=deepcopy(notice))
+                changed = True
+        if device["session"] and now >= summary["expires"] and not any(c.get("started") is not None for c in device["channels"].values()):
+            self.finish(key, summary["expires"], "expired")
+            changed = True
+        return changed
+
+    def check_band(self, token, config, reading, measured, now):
+        rule = config["band"]
+        stamp = reading.get("ambient_epoch", reading.get("epoch")) if rule["source"] == "ambient" else reading.get("epoch")
+        if not fresh({"temperature": measured, "epoch": stamp}, now):
+            self.pending.pop(token, None)
+            return None, False
+        high, low, margin = rule["high"], rule["low"], rule["margin"]
+        side = "high" if measured > high else "low" if low is not None and measured < low else None
+        if side and side != config.get("band_state"):
+            previous, since, last = self.pending.get(token, (None, now, now))
+            if previous != side or now - last > FRESH_SECONDS:
+                since = now
+            self.pending[token] = (side, since, now)
+            if now - since >= rule["delay"] * 60:
+                config["band_state"] = side
+                return "band_" + side, True
+        else:
+            self.pending.pop(token, None)
+            if config.get("band_state") and measured <= high - margin and (low is None or measured >= low + margin):
+                config.pop("band_state")
+                return None, True
+        return None, False
+
     def tick(self, readings, now, options=None):
         options = options or {}
         self.options = options
@@ -196,6 +448,9 @@ class Engine:
         changed = False
         for key, device in self.data["devices"].items():
             sid = device["session"]
+            if sid:
+                changed = self.advance_deadlines(key, device, sid, now, notices) or changed
+                sid = device["session"]
             history = self.histories.get(sid)
             current = readings.get(key, {})
             recent = self.live_history.setdefault(key, [])
@@ -203,17 +458,33 @@ class Engine:
                 recent.append(self.sample(device, current, now))
                 self.live_history[key] = recent[-120:]
             if history and (not history["samples"] or now - history["samples"][-1]["at"] >= SAMPLE_SECONDS):
-                history["samples"].append(self.sample(device, current, now))
-                self.data["index"][sid]["sample_count"] = len(history["samples"])
-                history["summary"] = deepcopy(self.data["index"][sid])
-                changed = True
+                sample = self.sample(device, current, now)
+
+                def has_data(point):
+                    return any(c.get("temperature") is not None or c.get("ambient") is not None for c in point["channels"].values())
+
+                if not history["samples"] or has_data(sample) or has_data(history["samples"][-1]):
+                    history["samples"].append(sample)
+                    self.data["index"][sid]["sample_count"] = len(history["samples"])
+                    history["summary"] = deepcopy(self.data["index"][sid])
+                    changed = True
             for channel, config in device["channels"].items():
                 row = current.get(channel, {})
                 ready = bool(
-                    sid and config["armed"] and config["target"] > 0 and fresh(row, now) and row["temperature"] >= config["target"]
+                    sid
+                    and config["armed"]
+                    and not config.get("band")
+                    and config["target"] > 0
+                    and fresh(row, now)
+                    and row["temperature"] >= config["target"]
                 )
                 pending_key = (key, channel)
                 kind = None
+                band = config.get("band")
+                measured = number(row.get(band["source"] if band else "temperature"))
+                if band and sid and config["armed"]:
+                    kind, band_changed = self.check_band((key, channel, "band"), config, row, measured, now)
+                    changed = band_changed or changed
                 if not ready:
                     self.pending.pop(pending_key, None)
                 else:
@@ -227,22 +498,23 @@ class Engine:
                         if config.get("rest_auto") and minutes > 0:
                             config["rest"] = now + minutes * 60
                             config["rest_source"] = "auto"
+                kinds = [kind] if kind else []
                 for reminder in ("snooze", "rest"):
                     deadline = config[reminder]
                     if deadline is not None and now - deadline > 300:
                         config[reminder] = None
                         self.event(key, now, "reminder_expired", channel=channel, reminder=reminder)
                         changed = True
-                    elif deadline is not None and now >= deadline and sid and config["armed"] and (reminder == "rest" or ready):
+                    elif deadline is not None and now >= deadline and sid and (reminder == "rest" or (config["armed"] and ready)):
                         config[reminder] = None
-                        kind = reminder
-                if kind:
+                        kinds.append(reminder)
+                for kind in kinds:
                     notice = {
                         "device_id": key,
                         "device_name": device["alias"],
                         "channel": channel,
                         "name": config["name"],
-                        "temperature": number(row.get("temperature")),
+                        "temperature": measured,
                         "target": config["target"],
                         "session": sid,
                         "generation": config["generation"],
@@ -261,7 +533,9 @@ class Engine:
             "channels": {
                 channel: {
                     "temperature": row.get("temperature") if fresh(row, now) else None,
-                    "ambient": row.get("ambient") if fresh(row, now) else None,
+                    "ambient": row.get("ambient")
+                    if fresh({"temperature": row.get("ambient"), "epoch": row.get("ambient_epoch", row.get("epoch"))}, now)
+                    else None,
                     "battery": row.get("battery"),
                     "target": config["target"],
                     "armed": config["armed"],
@@ -293,7 +567,7 @@ class Engine:
                         if device["model"] == "iht2pb":
                             device["battery_alerted_session"] = device["session"]
                 rule = config["stall"]
-                enabled = options.get("stall") if rule["enabled"] is None else rule["enabled"]
+                enabled = not config.get("band") and (options.get("stall") if rule["enabled"] is None else rule["enabled"])
                 stall_key = (key, channel)
                 if not enabled or not rule["min_temp"] <= row["temperature"] < config["target"]:
                     self.stall_tracking.pop(stall_key, None)
@@ -341,6 +615,16 @@ class Engine:
                     if output["state"] in {"queued", "error"}:
                         output["state"] = "cancelled"
 
+    def notice_subject(self, key, channel):
+        device = self.data["devices"][key]
+        row = self.data["index"].get(device["session"], {})
+        cook = row.get("name", "") if row.get("named", row.get("name") != row.get("device_name")) else ""
+        cook = device["channels"][channel].get("cook_name", cook)
+        phase = food_or_phase(device, channel, device["channels"][channel]["name"])
+        if cook and phase and cook.casefold() != phase.casefold():
+            return f"{cook}: {phase}"
+        return phase or cook
+
     def enqueue(self, notice, outputs, now):
         identifier = uuid4().hex
         self.data["outbox"][identifier] = {**deepcopy(notice), "id": identifier, "created": now, "outputs": outputs}
@@ -364,7 +648,9 @@ class Engine:
         device = self.data["devices"][event["device_id"]]
         config = device["channels"][event["channel"]]
         if event["kind"] != "test" and (
-            device["session"] != event["session"] or config["generation"] != event["generation"] or not config["armed"]
+            device["session"] != event["session"]
+            or config["generation"] != event["generation"]
+            or (not config["armed"] and event["kind"] not in {"rest", "expiry"})
         ):
             raise ValueError("That notification belongs to an older cook")
         for key, output in event["outputs"].items():
@@ -390,6 +676,11 @@ class Engine:
                 reading = readings.get(key, {}).get(channel, {})
                 config.update(reading)
                 config["fresh"] = fresh(reading, now)
+                band = config.get("band")
+                if band and band["source"] == "ambient":
+                    config["fresh"] = fresh(
+                        {"temperature": reading.get("ambient"), "epoch": reading.get("ambient_epoch", reading.get("epoch"))}, now
+                    )
                 since = self.pending.get((key, channel))
                 config["ready_seconds"] = max(0, now - since) if since is not None else 0
                 config["status"] = (
@@ -403,8 +694,12 @@ class Engine:
                     if since is not None
                     else "cooking"
                 )
-                config["reached"] = config["alerted"] == config["generation"]
-                notice = self.data["outbox"].get(config.get("last_notice"), {})
+                config["reached"] = bool(device["session"] and config["armed"] and config["alerted"] == config["generation"])
+                notice = (
+                    self.data["outbox"].get(config.get("last_notice"), {})
+                    if device["session"] and config.get("started") is not None
+                    else {}
+                )
                 config["delivery"] = [
                     {"id": name, **{field: value.get(field) for field in ("state", "label", "attempts", "error")}}
                     for name, value in notice.get("outputs", {}).items()
@@ -413,7 +708,7 @@ class Engine:
                 tracking = self.stall_tracking.get((row["id"], channel))
                 config["stall_progress"] = {"elapsed": max(0, now - tracking["since"]) if tracking else 0, "tracking": bool(tracking)}
                 rule = config["stall"]
-                enabled = self.options.get("stall") if rule["enabled"] is None else rule["enabled"]
+                enabled = not band and (self.options.get("stall") if rule["enabled"] is None else rule["enabled"])
                 config["stall_progress"]["reason"] = (
                     "not_armed"
                     if not config["armed"]
@@ -444,12 +739,13 @@ class Engine:
             row["recent"] = deepcopy((recorded or self.live_history.get(key, []))[-120:])
             result.append(row)
         return {
-            "version": "1.2.1",
+            "version": "1.3.0",
             "now": now,
             "initial_device": self.data.get("initial_device"),
             "devices": result,
             "history": sorted(deepcopy(list(self.data["index"].values())), key=lambda r: r["started"], reverse=True),
-            "preset": deepcopy(self.data["preset"]),
+            "preset": deepcopy(self.data.get("preset", {"name": "Custom", "target": 60})),
+            "presets": deepcopy(self.preset_library()),
             "tests": [
                 {
                     "id": event["id"],
@@ -466,11 +762,12 @@ class Engine:
         }
 
 
-def announcement(notice, device, italian):
+def announcement(notice, device, italian, unit="C"):
     """Food names belong in speech; model codes and entity IDs do not."""
-    name = notice["name"]
     default = next(c["name"] for c in device["layout"] if c["id"] == notice["channel"])
-    if name == default or name.lower() in {f"sonda {notice['channel']}", f"probe {notice['channel']}"}:
+    # Older queued notices predate subject snapshots; keep their original channel name.
+    name = notice.get("subject", food_or_phase(device, notice["channel"], notice["name"]))
+    if not name:
         channel = (
             (
                 f"Sonda {notice['channel']}"
@@ -481,19 +778,37 @@ def announcement(notice, device, italian):
             else default
         )
         name = f"{channel}, {device['alias']}"
-    if notice.get("disambiguate") and name == notice["name"]:
+    elif notice.get("disambiguate"):
         name = f"{name}, {device['alias']}, " + (f"sonda {notice['channel']}" if italian else f"probe {notice['channel']}")
-    value = f"{notice['temperature']:.1f}".rstrip("0").rstrip(".") if notice.get("temperature") is not None else ""
+    temperature = notice.get("temperature")
+    if temperature is not None and unit == "F":
+        temperature = temperature * 9 / 5 + 32
+    value = f"{temperature:.1f}".rstrip("0").rstrip(".") if temperature is not None else ""
+    degrees = ("gradi Fahrenheit" if italian else "degrees Fahrenheit") if unit == "F" else ("gradi" if italian else "degrees")
     if notice["kind"] == "battery":
         return f"{name}: batteria bassa." if italian else f"{name}: low battery."
+    if notice["kind"] == "expiry":
+        return (
+            f"{name}: la registrazione sta per scadere. Puoi prolungarla da Cook Control."
+            if italian
+            else f"{name}: recording expires soon. You can extend it in Cook Control."
+        )
+    if notice["kind"] in {"band_high", "band_low"}:
+        high = notice["kind"] == "band_high"
+        direction = ("sopra il massimo" if high else "sotto il minimo") if italian else ("above maximum" if high else "below minimum")
+        return f"{name}: {direction}, {value} {degrees}."
     if notice["kind"] == "stall":
         return (
-            f"{name}: la temperatura non sale da un po, siamo a {value} gradi."
+            f"{name}: la temperatura resta quasi ferma a {value} {degrees}."
             if italian
-            else f"{name}: the temperature has stalled at {value} degrees."
+            else f"{name}: the temperature has stalled at {value} {degrees}."
         )
     if notice["kind"] == "rest":
-        return f"{name}: il tempo di riposo e finito." if italian else f"{name}: the rest timer has finished."
+        return f"{name}: il tempo di riposo \u00e8 finito." if italian else f"{name}: the rest timer has finished."
     if notice["kind"] == "snooze":
-        return f"{name} e ancora sopra soglia, a {value} gradi." if italian else f"{name} is still above the target, at {value} degrees."
-    return f"{name} ha raggiunto {value} gradi." if italian else f"{name} has reached {value} degrees."
+        return (
+            f"{name} \u00e8 ancora sopra soglia, a {value} {degrees}."
+            if italian
+            else f"{name} is still above the target, at {value} {degrees}."
+        )
+    return f"{name} ha raggiunto {value} {degrees}." if italian else f"{name} has reached {value} {degrees}."

@@ -1,5 +1,7 @@
-import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,csv,loadHistory,series} from './inkbird-cook-session.mjs?v=1.2.1';
-import {probeColor,probeFigure,dial,sparkline} from './inkbird-cook-visuals.mjs?v=1.2.1';
+import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,series,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.3.0';
+import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.3.0-it.1';
+import {physicalRows,testsView} from './inkbird-cook-equipment.mjs?v=1.3.0';
+import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.3.0-it.1';
 
 const style = `
 :host{display:block;color:var(--primary-text-color);font:14px system-ui;letter-spacing:0;max-width:1400px;margin:0 auto;padding:12px 20px 28px}
@@ -32,18 +34,22 @@ canvas{display:block;width:100%;height:260px}.legend{display:flex;gap:12px;flex-
 @media(max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:550px){h1{font-size:22px}.history th:nth-child(3),.history td:nth-child(3){display:none}.session button{flex:1}.grid{gap:10px}article{padding:14px}.instrument{grid-template-columns:26px 128px minmax(0,1fr);gap:9px}.dial{width:124px;height:124px}.metrics{font-size:13px;gap:6px}}
 @media(max-width:360px){:host{padding-left:10px;padding-right:10px}.instrument{grid-template-columns:24px 120px minmax(0,1fr);gap:6px}.dial{width:116px;height:116px}.metrics div{display:block}.metrics b{display:block}}
+.test-results{max-width:940px;margin:auto}.test-results summary,.device-detail summary,[data-section=native]>summary{cursor:pointer;min-height:44px;padding:10px 0;overflow-wrap:anywhere}.test-results button,.toolbar label{max-width:100%;overflow-wrap:anywhere}.test-results h3{margin-top:16px}.toolbar label select{width:100%;min-width:0}.toolbar label{flex:1;min-width:0}.native-device:empty{margin:0}
+.mobile-destinations{display:none}@media(max-width:550px){.mobile-destinations{display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px}.mobile-destinations a{display:inline-flex;align-items:center;min-height:44px;color:var(--primary-color)}.mobile-destinations a:last-child{justify-content:center;min-width:44px}}
 `;
 
 class CookPanel extends HTMLElement {
-  constructor(){super();this.attachShadow({mode:'open'});this.data={devices:[],history:[]};this.view='';this.error='';this.busy=false;this.alive=false;this.cookDrafts={};}
+  constructor(){super();this.attachShadow({mode:'open'});this.data={devices:[],history:[]};this.view='';this.error='';this.busy=false;this.alive=false;}
   setConfig(config){this.config=config;this.render();}
   set hass(value){this._hass=value;const language=value.states['input_select.bbq_language']?.state,backend=value.states['sensor.inkbird_cook_control']?.state;const prefs=['input_select.inkbird_unit','input_select.bbq_accent','input_select.bbq_style','input_number.bbq_graph_max'].map(k=>value.states[k]?.state).join('|');if(language!==this.language||backend!==this.backendStatus||prefs!==this.prefs){this.language=language;this.backendStatus=backend;this.prefs=prefs;this.render();}if(this.isConnected)this.connect();}
   getCardSize(){return 8;}
   connectedCallback(){this.alive=true;this.connect();this.clock=setInterval(()=>this.render(),5000);}
   disconnectedCallback(){this.alive=false;this.unsubscribe?.();this.unsubscribe=null;this.connection=null;this.resize?.disconnect();clearInterval(this.clock);}
   t(en,it){return this.language==='Italiano'?it:en;}
+  get pageTitle(){return this.config?.presets?this.t('Preset library','Libreria preset'):this.config?.device?this.t('Physical thermometer settings','Impostazioni termometri fisici'):this.config?.test?this.t('Notification tests','Prove degli avvisi'):this.config?.history?this.t('Cooking history','Storico cotture'):this.t('Cooks and Home Assistant alerts','Cotture e avvisi Home Assistant');}
   get unit(){return this._hass?.states['input_select.inkbird_unit']?.state?.includes('F')?'F':'C';}
   temp(value){return temp(value,this.unit);}
+  stallValue(field,value){const converted=field==='rate'?celsiusTemperatureDelta(Number(value),this.unit):field==='min_temp'?celsiusTemperature(Number(value),this.unit):Number(value);return Math.round(converted*10000)/10000;}
   effective(c){return {...c,fresh:c.fresh&&(!c.epoch||Date.now()/1000-c.epoch<=120)};}
   async connect(){
     if(!this._hass||this.connection===this._hass.connection)return;
@@ -57,7 +63,9 @@ class CookPanel extends HTMLElement {
   call(action,payload={}){return this._hass.callWS({type:'inkbird_cook_control/command',action,payload});}
   async act(action,payload){
     this.busy=true;this.error='';
-    try{this.data=await this.call(action,payload);}
+    try{
+      this.data=await this.call(action,payload);
+    }
     catch(err){this.error=err.message||String(err);}
     finally{this.busy=false;this.render();}
   }
@@ -73,33 +81,34 @@ class CookPanel extends HTMLElement {
   render(force=false){
     if(!this.config)return;
     const d=this.selected();
-    if(!force&&this.shadowRoot.activeElement?.matches('input:not([type=checkbox]),select')){if(d)this.refreshLive(d);return;}
-    if(!force&&this.config.device&&d?.id===this.renderedDevice&&this.shadowRoot.querySelector('.native-device')){this.refreshLive(d);this.shadowRoot.querySelectorAll('hui-entities-card').forEach(card=>{card.hass=this._hass;});return;}
+    if(!force && this.cookingPage && this.shadowRoot.activeElement?.closest('.cook-form'))return;
+    if(!force&&!this.cookingPage&&this.shadowRoot.activeElement?.matches('input:not([type=checkbox]),select')){if(d&&!this.config.presets)this.refreshLive(d);return;}
+    const rows=this.config.device&&d?physicalRows(this._hass,d,(en,it)=>this.t(en,it)):null;
+    const physicalStamp=rows?JSON.stringify([d.id,this.language,this.backendStatus,this.data.devices.map(x=>[x.id,x.alias]),rows]):null;
+    if(!force&&rows&&physicalStamp===this.physicalStamp&&this.shadowRoot.querySelector('.native-device')){this.refreshLive(d);this.shadowRoot.querySelectorAll('hui-entities-card').forEach(card=>{card.hass=this._hass;});return;}
+    this.physicalStamp=physicalStamp;
     this.renderedDevice=d?.id;
     this.openCards=new Set([...this.shadowRoot.querySelectorAll('details[open]')].map(el=>`${el.closest('[data-channel]')?.dataset.channel}:${el.dataset.section}`));
-    this.shadowRoot.innerHTML=`<style>${style}</style><header><h1>Cook Control</h1><ha-icon icon="mdi:grill"></ha-icon></header>
+    this.shadowRoot.innerHTML=`<style>${style}${this.cookingPage?cookingStyle:''}</style><header>${this.config.test?`<h2>${e(this.pageTitle)}</h2>`:`<h1>${e(this.pageTitle)}</h1>`}<ha-icon icon="${this.config.presets?'mdi:book-open-variant':this.config.device?'mdi:thermometer-probe':'mdi:grill'}"></ha-icon>${this.cookingPage?`<nav class="mobile-destinations" aria-label="${this.t('Dashboard','Plancia')}"><a href="probes">${this.t('Physical thermometers','Termometri fisici')}</a><a href="settings" title="${this.t('Settings','Impostazioni')}" aria-label="${this.t('Settings','Impostazioni')}"><ha-icon icon="mdi:cog-outline"></ha-icon></a></nav>`:''}</header>
       <div id="live-error">${this.error?`<div class="error" role="alert">${e(this.error)}</div>`:''}</div>
       ${this.backendStatus!=='active'?`<div class="error" role="alert">${this.t('Cook Control backend is not active. Alerts are not being processed.','Il backend Cook Control non e attivo. Gli avvisi non vengono elaborati.')}</div>`:''}
-      ${this.config.test?this.renderTests():this.config.history?this.renderHistory():d?this.config.device?this.renderDevice(d):this.renderCook(d):`<p>${this.t('Waiting for registered INT-14-BW and IHT-2PB thermometers.','In attesa dei termometri INT-14-BW e IHT-2PB registrati.')}</p>`}`;
+      ${this.cookingPage?this.renderCook():this.config.presets?renderPresets(this):this.config.test?this.renderTests():this.config.history?this.renderHistory():d?this.renderDevice(d):`<p>${this.t('Waiting for registered INT-14-BW and IHT-2PB thermometers.','In attesa dei termometri INT-14-BW e IHT-2PB registrati.')}</p>`}`;
     const transparent=this._hass?.states['input_select.bbq_style']?.state==='Transparent';
     if(transparent)this.shadowRoot.querySelectorAll('article').forEach(el=>el.style.background='transparent');
     this.accent=({Ember:'#b85a27',Blue:'#2f7ce0',Green:'#34b56a',Purple:'#8a5cf0',Red:'#e0483a',Teal:'#1fb6b0'})[this._hass?.states['input_select.bbq_accent']?.state]||'#b85a27';
+    if(this.config.presets){bindPresets(this);return;}
+    if(this.cookingPage){bindCooking(this);return;}
     this.bind(d);
-    if(d)this.decorateLive(d);
-    if(this.config.device&&d)this.mountNative(d);
+    if(this.config.device&&d)this.mountNative(d,rows);
     if(this.config.history&&this.history)this.draw(this.history);
     else if(d?.recent?.length)this.draw({summary:{layout:d.layout},samples:d.recent});
   }
-  renderCook(d){
-    const armed=device=>Object.values(device.channels).filter(c=>c.armed).length;
-    return `<div class="overview">${this.data.devices.map(device=>`<button class="${device.id===d.id?'chosen':''}" data-view="${e(device.id)}">${e(device.alias)}<br><small>${armed(device)} ${armed(device)===1?this.t('alert on','avviso attivo'):this.t('alerts on','avvisi attivi')}</small></button>`).join('')}</div>
-      <div class="toolbar"><select aria-label="${this.t('Thermometer','Termometro')}" id="device">${this.data.devices.map(device=>`<option value="${e(device.id)}" ${device.id===d.id?'selected':''}>${e(device.alias)}</option>`).join('')}</select><button class="icon" id="rename" title="${this.t('Rename thermometer','Rinomina termometro')}"><ha-icon icon="mdi:pencil-outline"></ha-icon></button></div>
-      <div class="muted">${e(d.name)} &middot; ${d.model==='int14_bw'?'INT-14-BW &middot; 4 '+this.t('probes, food + ambient','sonde, cuore + ambiente'):'IHT-2PB &middot; '+this.t('built-in tip and 2 external probes','punta integrata e 2 sonde esterne')}</div>
-      <div class="connection-live">${this.renderConnection(d)}</div>
-      <div class="session">${d.cook?`<div><h2>${e(d.cook.name)}</h2><small>${new Date(d.cook.started*1000).toLocaleString()}</small></div><button id="finish"><ha-icon icon="mdi:stop-circle-outline"></ha-icon> ${this.t('Finish cook','Termina cottura')}</button>`:`<label class="field">${this.t('Cook name','Nome cottura')}<input id="cookname" maxlength="100" value="${e(this.cookDrafts[d.id]||'')}" placeholder="${this.t('Sunday BBQ','Grigliata della domenica')}"></label><button id="start" class="primary"><ha-icon icon="mdi:play-outline"></ha-icon> ${this.t('Start recording','Avvia storico')}</button>`}</div>
-      <div class="grid">${d.layout.map(layout=>this.renderChannel(d,layout)).join('')}</div>
-      ${d.recent?.length?`<h2>${this.t('Recent temperatures','Temperature recenti')}</h2><canvas role="img" aria-label="${this.t('Recent temperature trend','Andamento recente delle temperature')}"></canvas>`:''}`;
-  }
+  get cookingPage(){return this.config && !this.config.device && !this.config.history && !this.config.presets && !this.config.test;}
+  openDraft(seed){openCookingDraft(this,seed);}
+  renderCook(){return renderCooking(this);}
+  renderChannel(d,layout){return dishRow(this,d,layout);}
+  renderLive(d,layout){return dishLive(this,d,layout);}
+  renderAlarmOptions(draft){return alarmFields(this,draft);}
   renderConnection(d){
     const epochs=(d.epochs||[]).map(k=>Number(this._hass?.states[k]?.state)).filter(v=>Number.isFinite(v)&&v>0);
     const age=epochs.length?Math.max(0,Math.floor(Date.now()/1000-Math.max(...epochs))):null;
@@ -107,56 +116,95 @@ class CookPanel extends HTMLElement {
     const base=(d.inspection||[]).find(k=>k.endsWith('_base_battery'));
     const raw=d.battery_raw_entity;
     const battery=this._hass?.states[base||raw]?.state;
+    const source=transport?this._hass?.states[transport]?.state:d.model==='iht2pb'?'ble':null;
+    const link=({ble:'Bluetooth',lan:this.t('Local network','Rete locale')})[source?.toLowerCase()]||source;
     const batteryText=battery!==undefined&&battery!==''&&Number.isFinite(Number(battery))?e(battery)+(base?'%':''):'\u2014';
-    return `<p class="muted">${e(transport?this._hass.states[transport]?.state||'\u2014':this.t('Bluetooth','Bluetooth'))} &middot; ${age===null?this.t('No local packet','Nessun pacchetto locale'):age+' s '+this.t('ago','fa')}${base||raw?' &middot; '+(base?this.t('Base battery','Batteria base'):this.t('Battery level','Livello batteria'))+': '+batteryText:''}</p>`;
+    return `<p class="muted">${e(link&&!['unavailable','unknown'].includes(link)?link:this.t('Connection unknown','Connessione non nota'))} &middot; ${age===null?this.t('No local packet','Nessun pacchetto locale'):age+' s '+this.t('ago','fa')}${base||raw?' &middot; '+(base?this.t('Base battery','Batteria base'):this.t('Battery level','Livello batteria'))+': '+batteryText:''}</p>`;
   }
   renderDevice(d){
-    return `<div class="toolbar"><select id="device" aria-label="${this.t('Thermometer','Termometro')}">${this.data.devices.map(x=>`<option value="${e(x.id)}" ${x.id===d.id?'selected':''}>${e(x.alias)}</option>`).join('')}</select></div><h2>${e(d.alias)}</h2><div class="connection-live">${this.renderConnection(d)}</div><div class="native-device"></div><div class="grid">${d.layout.map(layout=>`<section class="device-detail" data-channel="${layout.id}"><h3>${e(this.channelName(d,layout,d.channels[layout.id]))}</h3><div class="live">${this.renderLive(d,layout)}</div><div class="native-probe" data-native-channel="${layout.id}"></div></section>`).join('')}</div>`;
+    const t=(en,it)=>this.t(en,it), rows=physicalRows(this._hass,d,t);
+    const advanced=(key,host,items)=>items.length?`<details data-section="native" ${this.openCards?.has(key+':native')?'open':''}><summary>${t('Advanced device controls','Controlli avanzati del dispositivo')}</summary><div ${host}></div></details>`:'';
+    return `<div class="toolbar"><label>${t('Thermometer','Termometro')} <select id="device">${this.data.devices.map(x=>`<option value="${e(x.id)}" ${x.id===d.id?'selected':''}>${e(x.alias)}</option>`).join('')}</select></label><button class="icon" id="rename" title="${t('Rename thermometer','Rinomina termometro')}" aria-label="${t('Rename thermometer','Rinomina termometro')}"><ha-icon icon="mdi:pencil-outline"></ha-icon></button></div>
+      <h2>${e(d.alias)}</h2><p>${t('These are the thermometer readings and physical controls, not the Home Assistant cooking alerts.','Qui trovi letture e comandi del termometro, non gli avvisi di cottura di Home Assistant.')}</p>
+      <div class="connection-live">${this.renderConnection(d)}</div><div class="native-device"></div>${advanced('undefined','data-native-advanced',rows.advanced)}
+      <div class="grid">${d.layout.map(layout=>`<section class="device-detail" data-channel="${e(layout.id)}"><h3>${e(this.channelName(d,layout,{name:layout.name}))}</h3><div data-native-channel="${e(layout.id)}"></div>${advanced(layout.id,'data-advanced-channel="'+e(layout.id)+'"',rows.probes[layout.id].advanced)}</section>`).join('')}</div>`;
   }
-  renderTests(){const labels={accepted:this.t('Service accepted','Accettato dal servizio'),queued:this.t('Queued','In coda'),sending:this.t('Sending','Invio'),error:this.t('Error','Errore'),unknown:this.t('Check delivery','Esito da verificare'),disabled:this.t('Disabled','Disattivato'),skipped:this.t('TV off','TV spenta')};return `<h2>${this.t('Test Echo and TV','Prova Echo e TV')}</h2><div class="row">${this.data.devices.map(d=>`<button data-test="${e(d.id)}"><ha-icon icon="mdi:bullhorn-outline"></ha-icon> ${e(d.alias)}</button>`).join('')}</div>${(this.data.tests||[]).slice().reverse().map(test=>`<div class="device-detail"><b>TEST ${e(test.device_name)}</b><div class="delivery">${test.outputs.map(o=>`<div>${e(o.label)}: ${labels[o.state]||e(o.state)}${o.error?' &middot; '+e(o.error):''}</div>`).join('')}</div></div>`).join('')}`;}
-  async mountNative(d){
-    const helpers=typeof window.loadCardHelpers==='function'?await window.loadCardHelpers():null;
-    const mount=(host,entities)=>{if(!host||!host.isConnected||!entities.length)return;const config={type:'entities',show_header_toggle:false,entities};const card=helpers?helpers.createCardElement(config):document.createElement('hui-entities-card');if(!card.setConfig)return;if(!helpers)card.setConfig(config);card.hass=this._hass;host.append(card);};
-    mount(this.shadowRoot.querySelector('.native-device'),(d.inspection||[]).filter(k=>this._hass.states[k]));
-    for(const layout of d.layout)mount(this.shadowRoot.querySelector(`[data-native-channel="${layout.id}"]`),[layout.entity,layout.ambient_entity,layout.target_entity,layout.battery_entity,...(layout.control_entities||[])].filter(k=>k&&this._hass.states[k]));
-  }
-  renderLive(d,layout){
-    const c=this.effective(d.channels[layout.id]),iht=d.model==='iht2pb',color=probeColor(c);
-    const statuses={off:this.t('HA alarm off','Allarme HA spento'),stale:this.t('Waiting for fresh readings','In attesa di letture recenti'),cooking:this.t('HA alarm on','Allarme HA attivo'),ready:this.t('Above target','Sopra soglia'),reached:this.t('Target reached','Soglia raggiunta'),notified:this.t('Target reached','Soglia raggiunta')};
-    const status=!c.fresh&&c.armed?statuses.stale:statuses[c.status]||e(c.status);
-    const deliveryNames={queued:this.t('Queued','In coda'),sending:this.t('Sending','Invio in corso'),accepted:this.t('Service accepted','Accettato dal servizio'),error:this.t('Error','Errore'),unknown:this.t('Check delivery','Esito da verificare'),disabled:this.t('Disabled','Disattivato'),cancelled:this.t('Cancelled','Annullato'),skipped:this.t('TV off','TV spenta')};
-    return `<p class="status">${status}${c.status==='ready'?` &middot; ${Math.min(30,Math.floor(c.ready_seconds))}/30 s`:''}</p><div class="instrument">${probeFigure(d.model,layout.id,color)}${dial(c,{target:this.t('target','soglia'),noTarget:this.t('No target','Nessuna soglia')},this.unit)}<div class="metrics">${!iht?`<div><span>${this.t('Ambient','Ambiente')}</span><b>${this.temp(c.ambient)}</b></div>`:''}<div><span>${this.t('HA target','Soglia HA')}</span><b>${c.target>0?this.temp(c.target):'\u2014'}</b></div><div><span>${this.t('Device alarm','Allarme termometro')}</span><b>${this.temp(c.device_target)}</b></div><div><span>${this.t('Battery','Batteria')}</span><b>${Number.isFinite(c.battery)?c.battery+'%':Number.isFinite(c.battery_raw)?this.t('level','livello')+' '+c.battery_raw:'\u2014'}</b></div>${c.battery_suspect?`<small>${this.t('Suspect battery report','Dato batteria sospetto')}</small>`:''}<small>${c.fresh?this.t('Recent reading','Lettura recente'):this.t('No recent reading','Nessuna lettura recente')}</small></div></div>${sparkline(d.recent||[],layout.id,this.accent||color,this.t('Temperature trend','Andamento temperatura'))}<div class="delivery">${(c.delivery||[]).map(output=>`<div class="row ${['error','unknown'].includes(output.state)?'failed':''}"><span>${e(output.label)}: ${deliveryNames[output.state]||e(output.state)}${output.error?' &middot; '+e(output.error):''}</span>${['error','unknown'].includes(output.state)?`<button class="icon" data-retry="${e(c.notice_id)}" data-output="${e(output.id)}" title="${this.t('Retry this output only','Riprova solo questa uscita')}"><ha-icon icon="mdi:refresh"></ha-icon></button>`:''}</div>`).join('')}</div>${c.stall_progress?.tracking?`<p class="stall-progress">${this.t('Stall observation','Verifica stallo')}: ${Math.floor(c.stall_progress.elapsed/60)} / ${c.stall?.minutes||45} min</p>`:''}${c.reached||c.status==='notified'?`<div class="row"><button data-reminder="snooze"><ha-icon icon="mdi:alarm-snooze"></ha-icon> Snooze</button><button data-reminder="rest"><ha-icon icon="mdi:timer-outline"></ha-icon> ${this.t('Rest','Riposo')}</button><button class="icon" data-reminder="dismiss" title="${this.t('Cancel reminders','Annulla promemoria')}"><ha-icon icon="mdi:bell-off-outline"></ha-icon></button></div>`:''}${c.snooze||c.rest?`<small>${this.t('Reminder','Promemoria')}: ${new Date((c.snooze||c.rest)*1000).toLocaleTimeString()}</small>`:''}`;
-  }
-  refreshLive(d){
-    for(const layout of d.layout){const article=this.shadowRoot.querySelector(`[data-channel="${layout.id}"]`);const host=article?.querySelector('.live');if(host){host.innerHTML=this.renderLive(d,layout);article.style.setProperty('--probe-color',probeColor(this.effective(d.channels[layout.id])));}}
-    const connection=this.shadowRoot.querySelector('.connection-live');if(connection)connection.innerHTML=this.renderConnection(d);
-    const error=this.shadowRoot.querySelector('#live-error');if(error)error.innerHTML=this.error?`<div class="error" role="alert">${e(this.error)}</div>`:'';
-    this.decorateLive(d);
-    this.bindLive(d);
-    this.shadowRoot.querySelectorAll('[data-test]').forEach(el=>el.onclick=()=>this.act('test',{device_id:el.dataset.test}));
-    if(!this.config.history&&d.recent?.length)this.draw({summary:{layout:d.layout},samples:d.recent});
-  }
-  decorateLive(d){
-    for(const layout of d.layout){const c=this.effective(d.channels[layout.id]);const host=this.shadowRoot.querySelector(`[data-channel="${layout.id}"] .metrics`);if(host&&c.fresh&&Number.isFinite(c.rate)&&!host.querySelector('.rate')){const row=document.createElement('div');row.className='rate';row.innerHTML=`<span>${this.t('Trend','Variazione')}</span><b>${c.rate>0?'+':''}${(c.rate*(this.unit==='F'?1.8:1)).toFixed(1)} \u00b0${this.unit}/h</b>`;host.append(row);}
-      const progress=c.stall_progress;const article=this.shadowRoot.querySelector(`[data-channel="${layout.id}"]`);if(progress&&!progress.tracking&&c.armed&&article){const reasons={disabled:this.t('Stall off','Stallo disattivato'),stale:this.t('Stall waiting for readings','Stallo in attesa di letture'),below_minimum:this.t('Below stall minimum temperature','Sotto la temperatura minima di stallo'),above_target:this.t('Stall excluded above target','Stallo escluso sopra soglia')};if(reasons[progress.reason]){const label=document.createElement('p');label.className='stall-progress';label.textContent=reasons[progress.reason];article.querySelector('.live')?.append(label);}}
+  renderTests(){return testsView(this.data,(en,it)=>this.t(en,it),this.openCards,this.busy);}
+  async mountNative(d,rows){
+    const hosts=[['.native-device',rows.device],['[data-native-advanced]',rows.advanced]];
+    for(const layout of d.layout)hosts.push([`[data-native-channel="${layout.id}"]`,rows.probes[layout.id].device],[`[data-advanced-channel="${layout.id}"]`,rows.probes[layout.id].advanced]);
+    // Capture hosts before awaiting helpers: a quick device switch must not mount stale controls.
+    const mounts=hosts.map(([selector,entities])=>[this.shadowRoot.querySelector(selector),entities]).filter(([host,entities])=>host&&entities.length);
+    let helpers;
+    try{helpers=await window.loadCardHelpers?.();}catch{/* Fall back to the registered native card. */}
+    for(const [host,entities] of mounts){
+      if(!host.isConnected)continue;
+      try{
+        const config={type:'entities',show_header_toggle:false,entities};
+        const card=helpers?helpers.createCardElement(config):document.createElement('hui-entities-card');
+        if(!helpers)card.setConfig(config);
+        card.hass=this._hass;host.append(card);
+      }catch{host.textContent=this.t('Native controls unavailable. Reload the dashboard.','Controlli nativi non disponibili. Ricarica la plancia.');}
     }
   }
-  renderChannel(d,layout){
-    const c=d.channels[layout.id],name=this.channelName(d,layout,c);
-    const iht=d.model==='iht2pb',color=probeColor(c),editing=this.customEditor?.device===d.id&&this.customEditor?.channel===layout.id;
-    return `<article data-channel="${layout.id}" class="probe-card ${c.fresh?'':'stale'}" style="--probe-color:${color}"><div class="split"><h3><span class="probe-tag">${iht?e(layout.name):'P'+layout.id}</span>${e(name===layout.name?'':name)}</h3><ha-icon icon="mdi:thermometer-probe"></ha-icon></div>
-      <div class="live">${this.renderLive(d,layout)}</div>
-      <div class="split"><label>${this.t('HA target','Soglia HA')} <input data-setting="target" type="number" min="0" max="${this.unit==='F'?662:350}" step="0.1" value="${c.target>0?displayTemperature(c.target,this.unit).toFixed(1):0}" aria-label="${this.t('HA target','Soglia HA')}"> \u00b0${this.unit}</label><label title="${this.t('Home Assistant alerts, not the device buzzer','Avvisi Home Assistant, non il cicalino del termometro')}"><input data-setting="armed" type="checkbox" ${c.armed?'checked':''} ${this.busy?'disabled':''}>${this.t('HA alarm','Allarme HA')}</label></div>
-      <details class="probe-settings" data-section="name" ${this.openCards?.has(layout.id+':name')||editing?'open':''}><summary>${this.t('Name and presets','Nome e preset')}</summary><div class="settings"><label class="field">${this.t('Food / probe name','Pietanza / nome sonda')}<input data-setting="name" value="${e(c.name===layout.name?name:c.name)}" maxlength="100"></label>
-      <select data-preset aria-label="Preset"><option value="">${this.t('Preset','Preset')}</option>${[['Beef Brisket',93],['Chicken',74],['Medium Steak',57],['Pork Ribs',90],['Salmon',52]].map(([label,value])=>`<option value="${label}|${value}">${label} &middot; ${this.temp(value)}</option>`).join('')}<option value="custom">${this.t('My preset','Il mio preset')}</option></select>
-      ${editing?this.renderCustomPreset():''}</div></details>${this.renderAlarmOptions(c,layout.id)}</article>`;
+  refreshLive(d){
+    const connection=this.shadowRoot.querySelector('.connection-live');if(connection)connection.innerHTML=this.renderConnection(d);
+    const error=this.shadowRoot.querySelector('#live-error');if(error)error.innerHTML=this.error?`<div class="error" role="alert">${e(this.error)}</div>`:'';
+    if(!this.config.history&&d.recent?.length)this.draw({summary:{layout:d.layout},samples:d.recent});
   }
-  renderAlarmOptions(c,id){const rule=c.stall||{enabled:null,minutes:45,rate:1,min_temp:40};return `<details class="alarm-options" data-section="alarms" ${this.openCards?.has(id+':alarms')?'open':''}><summary>${this.t('Stall and rest','Stallo e riposo')}</summary><div class="settings"><label>${this.t('Stall','Stallo')}<select data-stall="enabled"><option value="inherit" ${rule.enabled===null?'selected':''}>${this.t('Global default','Impostazione generale')}</option><option value="on" ${rule.enabled===true?'selected':''}>On</option><option value="off" ${rule.enabled===false?'selected':''}>Off</option></select></label><label>${this.t('Observation','Durata verifica')}<input data-stall="minutes" type="number" min="5" max="180" value="${rule.minutes}"> min</label><label>${this.t('Maximum rise','Variazione massima')}<input data-stall="rate" type="number" min="0.1" max="10" step="0.1" value="${rule.rate}"> \u00b0C/h</label><label>${this.t('Minimum temperature','Temperatura minima')}<input data-stall="min_temp" type="number" min="0" max="150" value="${rule.min_temp}"> \u00b0C</label><label><input data-option="rest_auto" type="checkbox" ${c.rest_auto!==false?'checked':''}>${this.t('Automatic rest reminder','Promemoria riposo automatico')}</label><label>${this.t('Rest duration','Durata riposo')}<input data-option="rest_minutes" type="number" min="0" max="1440" placeholder="${e(this._hass?.states['input_number.bbq_rest_minutes']?.state||'0')}" value="${c.rest_minutes??''}"> min</label></div></details>`;}
-  renderCustomPreset(){const draft=this.customEditor.draft;return `<div class="custom-preset"><h3>${this.t('My preset','Il mio preset')}</h3><label class="field">${this.t('Preset name','Nome preset')}<input data-custom="name" value="${e(draft.name)}" maxlength="100"></label><label>${this.t('Temperature','Temperatura')} <input data-custom="target" type="number" min="${this.unit==='F'?32:0.1}" max="${this.unit==='F'?662:350}" step="0.1" value="${displayTemperature(draft.target,this.unit).toFixed(1)}"> \u00b0${this.unit}</label><div class="row"><button data-custom-action="save" title="${this.t('Save preset without changing the cook','Salva il preset senza cambiare la cottura')}"><ha-icon icon="mdi:content-save-outline"></ha-icon> ${this.t('Save','Salva')}</button><button data-custom-action="apply" class="primary">${this.t('Use on this probe','Usa su questa sonda')}</button><button class="icon" data-custom-action="cancel" title="${this.t('Close without applying','Chiudi senza applicare')}"><ha-icon icon="mdi:close"></ha-icon></button></div>${this.presetSaved?`<small>${this.t('Preset saved','Preset salvato')}</small>`:''}</div>`;}
   renderHistory(){
-    return `<h2 style="margin-top:20px">${this.t('Cooking history','Storico cotture')}</h2><table class="history"><thead><tr><th>${this.t('Cook','Cottura')}</th><th>${this.t('Thermometer','Termometro')}</th><th>${this.t('Started','Inizio')}</th></tr></thead><tbody>${this.data.history.map(row=>`<tr><td><button data-history="${row.id}">${e(row.name)}${row.ended?'':` &middot; ${this.t('active','in corso')}`}</button></td><td>${e(row.device_name)}</td><td>${new Date(row.started*1000).toLocaleString()}</td></tr>`).join('')}</tbody></table>
-      ${this.history?`<div class="split"><h2>${e(this.history.summary.name)}</h2><div class="row"><button data-export="csv"><ha-icon icon="mdi:download"></ha-icon> CSV</button><button data-export="json" title="${this.t('Download full session','Scarica sessione completa')}">JSON</button></div></div><div class="legend">${this.history.summary.layout.map((c,i)=>`<span style="--line:${['#168b89','#e38b19','#ca4a72','#6476d2'][i]}">${e(c.name)}</span>`).join('')}</div><canvas aria-label="${this.t('Recorded temperatures in Celsius','Temperature registrate in gradi Celsius')}" role="img"></canvas><small>${this.t('Solid: food. Dotted: ambient. Gaps: no recent reading.','Linea continua: cuore. Tratteggio: ambiente. Vuoti: nessuna lettura recente.')}</small>
-      <h3 style="margin-top:18px">${this.t('Session events','Eventi della cottura')}</h3>${this.history.events.slice(-80).reverse().map(event=>`<div class="event"><small>${new Date(event.at*1000).toLocaleString()}</small> &middot; ${this.eventText(event)}</div>`).join('')}`:`<p class="muted">${this.t('Recordings start when you start a cook or enable its first alert.','La registrazione parte quando avvii una cottura o attivi il primo avviso.')}</p>`}`;
+    const t=(en,it)=>this.t(en,it);
+    const filters=this.historyFilters||{}, inputs=this.historyFilterInputs||filters;
+    const archive=this.data.history.filter(r=>r.ended!=null), rows=archive.filter(r=>archiveMatches(r,filters));
+    const finished=this.data.history.filter(r=>r.ended==null).flatMap(r=>(r.dishes||[]).flatMap((d,i)=>
+      d.ended==null?[]:[{r,d,i}]));
+    const dishes=finished.filter(({r,d})=>archiveMatches({name:r.name,device_id:r.device_id,
+      started:d.started,ended:d.ended,dishes:[d]},filters)).sort((a,b)=>b.d.ended-a.d.ended);
+    const devices=new Map([...archive,...finished.map(x=>x.r)].map(r=>[r.device_id,r.device_name]));
+    const date=at=>new Date(at*1000).toLocaleString(this.language==='Italiano'?'it-IT':undefined,{dateStyle:'medium',timeStyle:'short'});
+    const duration=r=>{
+      const mins=Math.max(0,Math.floor((r.ended-r.started)/60));
+      return `${Math.floor(mins/60)} h ${mins%60} min`;
+    };
+    const outcome=value=>value==='expired'?t('Expired','Scaduta'):value==='finished'?t('Finished','Terminata'):t('Outcome not recorded','Esito non registrato');
+    const list=`<h2>${t('Cooking archive','Archivio cotture')}</h2>
+      <form data-history-filters class="archive-filters">
+      <label class="field">${t('Food or title','Pietanza o titolo')}<input type="search" name="food" value="${e(inputs.food)}"></label>
+      <label class="field">${t('Thermometer','Termometro')}<select name="device"><option value="">${t('All','Tutti')}</option>${[...devices].map(([id,name])=>`<option value="${e(id)}" ${id===inputs.device?'selected':''}>${e(name)}</option>`).join('')}</select></label>
+      <label class="field">${t('Started from','Inizio dal')}<input type="date" name="from" value="${e(inputs.from)}"></label>
+      <label class="field">${t('Through','Al')}<input type="date" name="to" value="${e(inputs.to)}"></label>
+      <div class="row"><button type="submit"><ha-icon icon="mdi:filter-outline"></ha-icon> ${t('Filter','Filtra')}</button><button type="reset" title="${t('Clear filters','Azzera filtri')}" aria-label="${t('Clear filters','Azzera filtri')}"><ha-icon icon="mdi:filter-remove-outline"></ha-icon></button></div></form>
+      <p role="status">${t('Results','Risultati')}: ${rows.length+dishes.length}</p>
+      ${dishes.length?`<h3>${t('Finished dishes in open cooks','Pietanze gi\u00e0 concluse in eventi ancora aperti')}</h3>${dishes.map(({r,d,i})=>{
+        const target=d.band?(d.band.low==null?'&le; '+this.temp(d.band.high):this.temp(d.band.low)+' &ndash; '+this.temp(d.band.high)):
+          d.target>0?this.temp(d.target):'';
+        return `<div class="archive-result"><div><strong>${e(d.name)}</strong><small>${e(d.cook_name||r.name)} &middot; ${e(r.device_name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)}</small></div>
+          <div><time datetime="${new Date(d.started*1000).toISOString()}">${e(date(d.started))}</time> &ndash; <time datetime="${new Date(d.ended*1000).toISOString()}">${e(date(d.ended))}</time>
+          <small>${duration(d)} &middot; ${outcome(d.outcome)}${target?' &middot; '+target:''}</small></div>
+          <button data-history-finished="${e(r.id)}" data-index="${i}"><ha-icon icon="mdi:content-copy"></ha-icon> ${t('Reuse dish','Riutilizza pietanza')}</button></div>`;
+      }).join('')}` : ''}
+      <h3>${t('Archived cooks','Eventi archiviati')}</h3>${rows.map(r=>{
+        const foods=[...new Set((r.dishes?.length?r.dishes:r.layout||[]).map(d=>d.name).filter(Boolean))].join(', ');
+        return `<div class="archive-result"><button data-history="${e(r.id)}" aria-pressed="${this.historyId===r.id}">${e(r.name)}</button><div>${e(foods)}<small>${e(r.device_name)}</small></div><div><time datetime="${new Date(r.started*1000).toISOString()}">${e(date(r.started))}</time><small>${duration(r)} &middot; ${outcome(r.outcome)}</small></div></div>`;
+      }).join('') || `<p>${t('No matching archived cooks.','Nessuna cottura archiviata corrispondente.')}</p>`}`;
+    const style=`<style>.archive-filters,.archive-result{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));align-items:end;gap:8px;margin:12px 0}.archive-filters select{width:100%}.archive-result{align-items:center;border-bottom:1px solid var(--divider-color);padding:8px 0;overflow-wrap:anywhere}.archive-result small{display:block}.archive-result button{text-align:left;overflow-wrap:anywhere}.archive-detail{margin:20px 0;overflow-wrap:anywhere}.archive-detail .row{margin:10px 0}@media(max-width:550px){.archive-result{grid-template-columns:1fr}.archive-result button{justify-self:start}}</style>`;
+    const h=this.history;
+    if(!h)return style+list+(this.historyLoading?`<p role="status">${t('Loading archive&hellip;','Caricamento archivio&hellip;')}</p>`:'');
+    const s=archive.find(r=>r.id===h.summary.id)||h.summary;
+    const drafts=historyDrafts(s,h.reuseSamples||h.samples), pages=Math.ceil(h.total_samples/1000);
+    const p=h.pageIndex;
+    return style+list+`<section class="archive-detail"><h2>${e(s.name)}</h2><p>${e(date(s.started))} &middot; ${duration(s)} &middot; ${outcome(s.outcome)}</p>
+      ${(s.dishes||[]).map(d=>`<div>${e(d.name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)} &middot; ${duration(d)} &middot; ${outcome(d.outcome)}</div>`).join('')}
+      <div class="row"><button data-history-rename><ha-icon icon="mdi:pencil-outline"></ha-icon> ${t('Edit title','Modifica titolo')}</button>
+      ${['csv','json'].map(f=>`<button data-export="${f}" ${this.historyExporting?'disabled':''}><ha-icon icon="mdi:download"></ha-icon> ${f.toUpperCase()}</button>`).join('')}</div>
+      <div class="row">${drafts.length>1?`<label>${t('Dish','Pietanza')} <select data-history-dish>${drafts.map((d,i)=>`<option value="${i}" ${i===this.historyDish?'selected':''}>${e(d.name)} (${t('probe','sonda')} ${e(d.channel)})</option>`).join('')}</select></label>`:''}<button data-history-reuse><ha-icon icon="mdi:content-copy"></ha-icon> ${t('Reuse as a new cook','Riutilizza come nuova cottura')}</button></div>
+      <h3>${t('Temperatures','Temperature')}</h3>
+      <div class="row"><button data-history-page="" ${p==null?'disabled':''}>${t('Overview','Panoramica')}</button>
+      ${pages?`<form data-history-jump class="row"><label>${t('Sample page','Pagina campioni')} <input name="page" type="number" min="1" max="${pages}" required value="${(p??0)+1}"> / ${pages}</label><button>${t('Open','Apri')}</button></form>`:''}</div>
+      <small>${p==null&&h.total_samples>h.samples.length?t('Sampled overview','Panoramica campionata')+': ':''}${h.samples.length} / ${h.total_samples} ${t('samples','campioni')}</small>
+      <div class="legend">${(s.layout||[]).map((c,i)=>`<span style="--line:${['#168b89','#e38b19','#ca4a72','#6476d2'][i]}">${e(c.name)}</span>`).join('')}</div>
+      <canvas aria-label="${t('Recorded temperatures','Temperature registrate')}" role="img"></canvas><small>${t('Solid: food. Dotted: ambient.','Linea continua: cuore. Tratteggio: ambiente.')}</small>
+      <h3>${t('Latest events','Ultimi eventi')} (${h.events.length} / ${h.total_events})</h3>${[...h.events].reverse().map(v=>`<div class="event"><small>${e(date(v.at))}</small> &middot; ${this.eventText(v)}</div>`).join('')}</section>`;
   }
   eventText(event){
     const labels={settings:this.t('Probe settings saved','Impostazioni sonda salvate'),finished:this.t('Cook finished','Cottura terminata'),alert:this.t('Alarm generated','Allarme generato'),notification_result:this.t('Notification result','Esito avviso'),rest:this.t('Rest timer started','Timer riposo avviato'),snooze:this.t('Reminder postponed','Promemoria rinviato'),dismiss:this.t('Reminders cancelled','Promemoria annullati'),reminder_expired:this.t('Reminder expired','Promemoria scaduto')};
@@ -167,37 +215,103 @@ class CookPanel extends HTMLElement {
     return parts.map(e).join(' &middot; ');
   }
   bind(d){
-    this.shadowRoot.querySelectorAll('[data-view]').forEach(el=>el.onclick=()=>this.select(el.dataset.view));
     const select=this.shadowRoot.querySelector('#device');if(select)select.onchange=()=>this.select(select.value);
     const rename=this.shadowRoot.querySelector('#rename');if(rename)rename.onclick=()=>{const name=prompt(this.t('Thermometer name','Nome termometro'),d.alias);if(name?.trim())this.act('rename',{device_id:d.id,name});};
-    const start=this.shadowRoot.querySelector('#start');if(start)start.onclick=()=>this.act('start',{device_id:d.id,name:this.shadowRoot.querySelector('#cookname').value});
-    const cookname=this.shadowRoot.querySelector('#cookname');if(cookname)cookname.oninput=()=>{this.cookDrafts[d.id]=cookname.value;};
-    const finish=this.shadowRoot.querySelector('#finish');if(finish)finish.onclick=()=>{if(confirm(this.t('Finish this cook and switch off only its alerts?','Terminare questa cottura e spegnere solo i suoi avvisi?')))this.act('finish',{device_id:d.id});};
-    this.shadowRoot.querySelectorAll('[data-setting]').forEach(el=>el.onchange=()=>{const field=el.dataset.setting;this.act('configure',{device_id:d.id,channel:el.closest('[data-channel]').dataset.channel,settings:{[field]:field==='armed'?el.checked:field==='target'?(Number(el.value)===0?0:Math.round(celsiusTemperature(Number(el.value),this.unit)*10)/10):el.value}});});
-    this.shadowRoot.querySelectorAll('[data-preset]').forEach(el=>el.onchange=()=>{if(!el.value)return;const channel=el.closest('[data-channel]').dataset.channel;if(el.value==='custom'){const preset=this.data.preset||{name:this._hass.states['input_text.bbq_custom_name']?.state||this.t('Custom','Personalizzato'),target:Number(this._hass.states['input_number.bbq_custom_target']?.state)||60};this.customEditor={device:d.id,channel,draft:{...preset}};this.presetSaved=false;this.render(true);return;}const [name,target]=el.value.split('|');this.act('configure',{device_id:d.id,channel,settings:{name,target:Number(target)}});});
-    this.shadowRoot.querySelectorAll('[data-custom]').forEach(el=>el.oninput=()=>{this.customEditor.draft[el.dataset.custom]=el.dataset.custom==='target'?celsiusTemperature(Number(el.value),this.unit):el.value;this.presetSaved=false;});
-    this.shadowRoot.querySelectorAll('[data-custom-action]').forEach(el=>el.onclick=()=>this.customPreset(el.dataset.customAction));
-    this.shadowRoot.querySelectorAll('[data-stall]').forEach(el=>el.onchange=()=>this.act('configure',{device_id:d.id,channel:el.closest('[data-channel]').dataset.channel,settings:{stall:{[el.dataset.stall]:el.dataset.stall==='enabled'?(el.value==='inherit'?null:el.value==='on'):Number(el.value)}}}));
-    this.shadowRoot.querySelectorAll('[data-option]').forEach(el=>el.onchange=()=>this.act('configure',{device_id:d.id,channel:el.closest('[data-channel]').dataset.channel,settings:{[el.dataset.option]:el.type==='checkbox'?el.checked:el.value===''?null:Number(el.value)}}));
-    this.bindLive(d);
-    this.shadowRoot.querySelectorAll('[data-test]').forEach(el=>el.onclick=()=>this.act('test',{device_id:el.dataset.test}));
-    this.shadowRoot.querySelectorAll('[data-history]').forEach(el=>el.onclick=()=>{this.historyId=el.dataset.history;this.history=null;this.refreshHistory();});
-    this.shadowRoot.querySelectorAll('[data-export]').forEach(el=>el.onclick=async()=>{try{const history=await loadHistory((...args)=>this.call(...args),this.historyId);const format=el.dataset.export;const blob=new Blob([format==='csv'?csv(history):JSON.stringify(history,null,2)],{type:format==='csv'?'text/csv;charset=utf-8':'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`cook-${history.summary.id}.${format}`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(err){this.error=err.message;this.render(true);}});
+    this.shadowRoot.querySelectorAll('[data-test]').forEach(el=>el.onclick=()=>{
+      if(this.busy)return;
+      this.shadowRoot.querySelectorAll('[data-test]').forEach(button=>{button.disabled=true;});
+      return this.act('test',{device_id:el.dataset.test});
+    });
+    this.bindHistory();
   }
-  bindLive(d){
-    this.shadowRoot.querySelectorAll('[data-reminder]').forEach(el=>el.onclick=()=>this.act(el.dataset.reminder,{device_id:d.id,channel:el.closest('[data-channel]').dataset.channel}));
-    this.shadowRoot.querySelectorAll('[data-retry]').forEach(el=>el.onclick=()=>{if(confirm(this.t('Retry this output? Check that the previous message did not arrive.','Riprovo questa uscita? Verifica che il messaggio precedente non sia arrivato.')))this.act('retry',{notice_id:el.dataset.retry,output_id:el.dataset.output});});
+  bindHistory(){
+    const root=this.shadowRoot,form=root.querySelector('[data-history-filters]');
+    if(!form)return;
+    const apply=filters=>{
+      this.historyFilters=filters;this.historyFilterInputs={...filters};
+      if(!this.data.history.some(r=>r.id===this.historyId&&archiveMatches(r,filters))){
+        this.history=this.historyId=this.historyLoading=null;
+      }
+      this.render(true);
+    };
+    form.oninput=()=>{this.historyFilterInputs=Object.fromEntries(new FormData(form));};
+    form.onsubmit=event=>{event.preventDefault();apply(Object.fromEntries(new FormData(form)));};
+    form.onreset=event=>{event.preventDefault();apply({});};
+    root.querySelectorAll('[data-history-finished]').forEach(el=>el.onclick=()=>{
+      const row=this.data.history.find(r=>r.id===el.dataset.historyFinished);
+      const dish=row?.dishes?.[Number(el.dataset.index)];
+      if(dish?.ended!=null)this.openDraft(historyDrafts({...row,dishes:[dish]},[])[0]);
+    });
+    root.querySelectorAll('[data-history]').forEach(el=>el.onclick=()=>{
+      this.historyId=el.dataset.history;this.history=null;this.historyDish=0;
+      this.refreshHistory(null);
+    });
+    if(!this.history)return;
+    const s=this.history.summary;
+    const dish=root.querySelector('[data-history-dish]');
+    if(dish)dish.onchange=()=>{this.historyDish=Number(dish.value);};
+    root.querySelector('[data-history-reuse]').onclick=()=>{
+      const drafts=historyDrafts(this.data.history.find(r=>r.id===s.id)||s,this.history.reuseSamples);
+      this.openDraft(drafts[this.historyDish||0]||drafts[0]);
+    };
+    root.querySelector('[data-history-rename]').onclick=async()=>{
+      const row=this.data.history.find(r=>r.id===s.id)||s;
+      const name=prompt(this.t('Archive title','Titolo archivio'),row.name);
+      if(name==null||name.trim()===row.name)return;
+      try{
+        const saved=await this.call('history_rename',{session_id:s.id,name});
+        this.data={...this.data,history:this.data.history.map(r=>r.id===saved.id?saved:r)};
+        if(this.history?.summary.id===saved.id)this.history.summary=saved;
+        this.error='';
+      }catch(err){this.error=err.message||String(err);}
+      this.render(true);
+    };
+    root.querySelector('[data-history-page]').onclick=()=>this.refreshHistory(null);
+    const jump=root.querySelector('[data-history-jump]');
+    if(jump)jump.onsubmit=event=>{event.preventDefault();this.refreshHistory(Number(jump.elements.page.value)-1);};
+    root.querySelectorAll('[data-export]').forEach(el=>el.onclick=()=>this.exportHistory(s.id,el.dataset.export));
   }
-  async refreshHistory(){
-    const id=this.historyId;if(!id||this.historyLoading===id)return;this.historyLoading=id;
-    try{const previous=this.history?.summary?.id===id?this.history:null;let result;if(previous){const page=await this.call('history',{session_id:id,offset:previous.samples.length});result={summary:page.summary,events:page.events,samples:[...previous.samples,...page.samples]};if(page.next_offset!==null)result=await loadHistory((...args)=>this.call(...args),id);}else result=await loadHistory((...args)=>this.call(...args),id);if(id!==this.historyId)return;this.history=result;this.historyStamp=`${result.summary.sample_count}:${result.summary.ended}`;this.error='';}catch(err){this.error=err.message;}finally{if(this.historyLoading===id)this.historyLoading=null;this.render(true);}
+  async exportHistory(id,format){
+    if(this.historyExporting)return;
+    const filename=`cook-${id}.${format}`,mime=format==='csv'?'text/csv':'application/json';
+    this.historyExporting=true;this.error='';
+    try{
+      let handle;
+      if(typeof window.showSaveFilePicker==='function'){
+        try{handle=await window.showSaveFilePicker({suggestedName:filename,types:[{description:format.toUpperCase(),accept:{[mime]:[`.${format}`]}}]});}
+        catch(err){if(err.name!=='SecurityError')throw err;}
+      }
+      this.render(true);
+      const file=handle?await handle.createWritable():null;
+      const blob=await writeHistory(historyChunks((...args)=>this.call(...args),id,format),file,mime);
+      if(blob){
+        const url=URL.createObjectURL(blob);
+        try{const a=document.createElement('a');a.href=url;a.download=filename;a.click();}
+        finally{setTimeout(()=>URL.revokeObjectURL(url),60000);}
+      }
+    }catch(err){
+      if(err.name!=='AbortError')this.error=err instanceof RangeError
+        ?this.t('This archive exceeds 16 MiB. Open Home Assistant in a desktop browser with direct file saving over HTTPS.','Archivio oltre 16 MiB. Apri Home Assistant via HTTPS in un browser desktop con salvataggio diretto su file.')
+        :err.message||String(err);
+    }finally{this.historyExporting=false;this.render(true);}
   }
-  async customPreset(action){
-    if(action==='cancel'){this.customEditor=null;this.render(true);return;}
-    const editor=this.customEditor,draft=editor.draft;
-    if(!draft.name.trim()||draft.name.length>100||!Number.isFinite(draft.target)||draft.target<=0||draft.target>350){this.error=this.t('Enter a preset name and a valid temperature.','Inserisci un nome e una temperatura valida.');this.render(true);return;}
-    if(action==='apply'){await this.act('configure',{device_id:editor.device,channel:editor.channel,settings:{name:draft.name.trim(),target:draft.target}});if(!this.error)this.customEditor=null;this.render(true);return;}
-    this.busy=true;try{this.data=await this.call('preset',{name:draft.name.trim(),target:draft.target});this.presetSaved=true;this.error='';}catch(err){this.error=err.message||String(err);}finally{this.busy=false;this.render(true);}
+  async refreshHistory(pageIndex=null){
+    const id=this.historyId;
+    if(!id)return;
+    const request={id,pageIndex};
+    if(this.historyLoading?.id===id&&this.historyLoading.pageIndex===pageIndex)return;
+    this.historyLoading=request;
+    const previous=this.history?.summary.id===id?this.history:null;
+    this.render(true);
+    try{
+      const payload=pageIndex==null?{mode:'overview'}:{mode:'samples',offset:pageIndex*1000};
+      const h=await this.call('history',{session_id:id,...payload});
+      if(this.historyLoading!==request)return;
+      this.history={...h,pageIndex,reuseSamples:pageIndex==null?h.samples:previous?.reuseSamples||[],
+        events:pageIndex==null?h.events:previous?.events||[]};
+      this.historyStamp=`${h.summary.sample_count}:${h.summary.ended}`;this.error='';
+    }catch(err){if(this.historyLoading===request)this.error=err.message||String(err);}
+    finally{if(this.historyLoading===request){this.historyLoading=null;this.render(true);}}
   }
   draw(history){
     this.resize?.disconnect();const canvas=this.shadowRoot.querySelector('canvas');if(!canvas)return;

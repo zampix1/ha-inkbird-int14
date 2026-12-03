@@ -49,7 +49,7 @@ def plan(hass, notice, device, message, alexa_entities):
     if value("input_boolean.bbq_tv_alerts") == "on":
         service, entity = value("input_text.bbq_tv_notify_service"), value("input_text.bbq_tv_entity")
         if re.fullmatch(r"[a-z0-9_]+", service) and re.fullmatch(r"media_player\.[a-z0-9_]+", entity):
-            outputs["tv"] = output("TV", "notify", service, {"message": f"{title}: {full_message}"}, guard=entity, tv=True)
+            outputs["tv"] = output("TV", "notify", service, {"message": message}, guard=entity, tv=True)
         else:
             outputs["tv"] = output("TV", state="error", retryable=False, error="Invalid TV configuration")
     else:

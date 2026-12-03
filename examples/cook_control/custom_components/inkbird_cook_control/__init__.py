@@ -152,18 +152,87 @@ class Manager:
             raise ValueError("Invalid archive part")
         return Store(self.hass, 1, f"{DOMAIN}.session.{sid}" + ("." + part if part else ""))
 
+    async def history_rows(self, sid, source, field, start, stop):
+        """Only read the physical segments intersecting this half-open range."""
+        if start >= stop:
+            return []
+        if source.get("format") != 2:
+            return deepcopy(source[field][start:stop])
+        size = 120 if field == "samples" else 100
+        result = []
+        for index in range(start // size, (stop - 1) // size + 1):
+            part = await self.archive_store(sid, f"{field}.{index}").async_load()
+            base = index * size
+            end = min(size, stop - base)
+            if not isinstance(part, list) or len(part) < end:
+                raise ValueError("Cooking archive part missing or incomplete; restore backup")
+            result.extend(part[max(0, start - base) : end])
+        return result
+
     async def load_archive(self, sid):
         meta = await self.archive_store(sid).async_load()
-        if not meta or meta.get("format") != 2:
+        if not meta:
             return meta
-        result = {"summary": meta["summary"], "samples": [], "events": []}
-        for field, size in (("samples", 120), ("events", 100)):
-            count = meta[field]
-            for index in range((count + size - 1) // size):
-                rows = await self.archive_store(sid, f"{field}.{index}").async_load()
-                if rows is None:
-                    raise ValueError("Cooking archive part missing; restore backup")
-                result[field].extend(rows[: min(size, count - index * size)])
+        result = {"summary": deepcopy({**meta["summary"], **self.engine.data["index"].get(sid, {})})}
+        for field in ("samples", "events"):
+            count = meta[field] if meta.get("format") == 2 else len(meta[field])
+            result[field] = await self.history_rows(sid, meta, field, 0, count)
+        return result
+
+    async def history_page(self, payload):
+        sid = payload.get("session_id", "")
+        mode = payload.get("mode", "page")
+        if mode not in {"page", "samples", "events", "overview"}:
+            raise ValueError("Unknown history mode")
+        offset = int(payload.get("offset", 0))
+        if offset < 0:
+            raise ValueError("Invalid history offset")
+        async with self.lock:
+            if not self.ready:
+                raise ValueError("Cook Control is not ready")
+            if sid not in self.engine.data["index"]:
+                raise ValueError("Unknown session")
+            summary = deepcopy(self.engine.data["index"][sid])
+            source = self.engine.histories.get(sid)
+        # In-memory rows are append-only and remain valid if finish evicts the
+        # session during the request. Closed archive segments are immutable.
+        if source is None:
+            source = await self.archive_store(sid).async_load()
+        if not source:
+            raise ValueError("Cooking archive missing; restore backup")
+        # Older archives can carry metadata absent from the listing. Retain
+        # those fields in downloads while respecting titles edited in the index.
+        summary = {**source["summary"], **summary}
+        samples, events = (source[f] if source.get("format") == 2 else len(source[f]) for f in ("samples", "events"))
+        samples = min(samples, int(payload.get("limit", samples)))
+        events = min(events, int(payload.get("event_limit", events)))
+        if samples < 0 or events < 0:
+            raise ValueError("Invalid history limit")
+        result = {"summary": summary, "total_samples": samples, "total_events": events, "samples": [], "events": [], "next_offset": None}
+        if mode == "overview":
+            # Keep short contiguous runs so the chart retains real gaps and
+            # never interpolates across omitted hours. Include both endpoints.
+            if samples <= 384:
+                result["samples"] = await self.history_rows(sid, source, "samples", 0, samples)
+            else:
+                previous_stop = 0
+                result["overview_breaks"] = []
+                for i in range(24):
+                    start = i * (samples - 16) // 23
+                    if start != previous_stop:
+                        result["overview_breaks"].append(len(result["samples"]))
+                    result["samples"].extend(await self.history_rows(sid, source, "samples", start, start + 16))
+                    previous_stop = start + 16
+            result["events"] = await self.history_rows(sid, source, "events", max(0, events - 80), events)
+        else:
+            field = "events" if mode == "events" else "samples"
+            total = events if field == "events" else samples
+            stop = min(offset + (100 if field == "events" else 1000), total)
+            result[field] = await self.history_rows(sid, source, field, offset, stop)
+            result["next_offset"] = stop if stop < total else None
+            if mode == "page" and offset == 0:
+                result["events"] = await self.history_rows(sid, source, "events", 0, min(events, 100))
+                result["next_event_offset"] = 100 if events > 100 else None
         return result
 
     async def save(self):
@@ -199,8 +268,16 @@ class Manager:
         for key, device in self.engine.data["devices"].items():
             epochs = [number(state_value(self.hass, entity)) for entity in device.get("epochs", [])]
             epoch = max((value for value in epochs if value is not None), default=None)
-            result[key] = {
-                channel["id"]: {
+            result[key] = {}
+            for channel in device["layout"]:
+                state = self.hass.states.get(channel["entity"])
+                attributes = state.attributes if state else {}
+                # Older drivers only expose a device-wide epoch. A channel epoch,
+                # even when unknown, must never be replaced by another probe's data.
+                channel_epoch = number(attributes["temperature_update_epoch"]) if "temperature_update_epoch" in attributes else epoch
+                ambient_state = self.hass.states.get(channel["ambient_entity"]) if channel["ambient_entity"] else None
+                ambient_attributes = ambient_state.attributes if ambient_state else {}
+                result[key][channel["id"]] = {
                     "temperature": temperature(self.hass, channel["entity"]),
                     "ambient": temperature(self.hass, channel["ambient_entity"]),
                     "battery": number(state_value(self.hass, channel["battery_entity"])),
@@ -212,10 +289,11 @@ class Manager:
                         else None
                     ),
                     "battery_low": state_value(self.hass, device.get("battery_low_entity")) == "on",
-                    "epoch": epoch,
+                    "epoch": channel_epoch,
+                    "ambient_epoch": number(ambient_attributes["temperature_update_epoch"])
+                    if "temperature_update_epoch" in ambient_attributes
+                    else epoch,
                 }
-                for channel in device["layout"]
-            }
         self.readings = result
         return result
 
@@ -230,7 +308,7 @@ class Manager:
             "active" if self.ready else "starting",
             {
                 "friendly_name": "Cook Control",
-                "version": "1.2.1",
+                "version": snapshot["version"],
                 "device_count": len(snapshot["devices"]),
                 "active_cooks": sum(bool(d["session"]) for d in snapshot["devices"]),
             },
@@ -273,11 +351,18 @@ class Manager:
                             config["alerted"] = config["generation"]
                 self.engine.data["migrated"] = True
             if not self.engine.data.get("preset_migrated"):
-                self.engine.data["preset"] = {
-                    "name": state_value(self.hass, "input_text.bbq_custom_name") or "Custom",
-                    "target": number(state_value(self.hass, "input_number.bbq_custom_target")) or 60,
-                }
+                name = state_value(self.hass, "input_text.bbq_custom_name")
+                target = number(state_value(self.hass, "input_number.bbq_custom_target"))
+                if name in {"unknown", "unavailable"}:
+                    name = None
+                previous = self.engine.data.get("preset")
+                if (not previous or previous == {"name": "Custom", "target": 60}) and (name or target):
+                    self.engine.data["preset"] = {
+                        "name": name or "Custom",
+                        "target": target or 60,
+                    }
                 self.engine.data["preset_migrated"] = True
+            self.engine.initialize_presets()
             self.read()
             await self.save()
             self.ready = True
@@ -306,6 +391,10 @@ class Manager:
             if changed or notices:
                 try:
                     await self.save()
+                    for sid in list(self.engine.histories):
+                        if self.engine.data["index"][sid]["ended"] is not None:
+                            self.engine.histories.pop(sid)
+                            self.archive_versions.pop(sid, None)
                 except Exception:
                     self.ready = False
                     self.publish()
@@ -317,15 +406,21 @@ class Manager:
     def enqueue(self, notice):
         italian = state_value(self.hass, "input_select.bbq_language") == "Italiano"
         device = self.engine.data["devices"][notice["device_id"]]
-        duplicates = [
-            (d, key)
-            for d in self.engine.data["devices"].values()
-            if d["session"]
-            for key, config in d["channels"].items()
-            if config["armed"] and config["name"].casefold() == notice["name"].casefold()
-        ]
-        notice["disambiguate"] = len(duplicates) > 1
-        message = announcement(notice, device, italian)
+        subject = self.engine.notice_subject(notice["device_id"], notice["channel"])
+        notice["subject"] = subject
+        notice["disambiguate"] = (
+            bool(subject)
+            and sum(
+                self.engine.notice_subject(d["id"], key).casefold() == subject.casefold()
+                for d in self.engine.data["devices"].values()
+                if d["session"]
+                for key, config in d["channels"].items()
+                if config["armed"]
+            )
+            > 1
+        )
+        unit = "F" if (state_value(self.hass, "input_select.inkbird_unit") or "").endswith("F") else "C"
+        message = announcement(notice, device, italian, unit)
         alexa = {entity.entity_id for entity in er.async_get(self.hass).entities.values() if entity.platform == "alexa_media"}
         return self.engine.enqueue(notice, plan(self.hass, notice, device, message, alexa), time.time())
 
@@ -376,7 +471,12 @@ class Manager:
                 state, error = "error", type(err).__name__
             async with self.lock:
                 output.update(state=state, error=error, next_at=time.time() + 15 * 2 ** (output["attempts"] - 1))
-                if event["kind"] != "test":
+                device = self.engine.data["devices"].get(event["device_id"], {})
+                if (
+                    event["kind"] != "test"
+                    and device.get("session") == event["session"]
+                    and device["channels"][event["channel"]]["generation"] == event["generation"]
+                ):
                     self.engine.event(
                         event["device_id"],
                         time.time(),
@@ -392,6 +492,8 @@ class Manager:
                 await asyncio.sleep(min(20, max(6, len(request["data"].get("message", "")) / 14)))
 
     async def command(self, action, payload):
+        if action == "history":
+            return await self.history_page(payload)
         async with self.lock:
             if not self.ready:
                 raise ValueError("Cook Control is not ready; check the Home Assistant log")
@@ -400,29 +502,24 @@ class Manager:
             if action == "snapshot":
                 self.read()
                 return self.snapshot()
-            if action == "history":
+            if action == "history_rename":
                 sid = payload.get("session_id", "")
-                if sid not in self.engine.data["index"]:
-                    raise ValueError("Unknown session")
-                history = self.engine.histories.get(sid) or await self.load_archive(sid)
-                offset = int(payload.get("offset", 0))
-                if offset < 0:
-                    raise ValueError("Invalid offset")
-                total = min(len(history["samples"]), int(payload.get("limit", len(history["samples"]))))
-                if total < 0:
-                    raise ValueError("Invalid history limit")
-                return {
-                    "summary": deepcopy(history["summary"]),
-                    "events": deepcopy(history["events"]),
-                    "samples": deepcopy(history["samples"][offset : min(total, offset + 1000)]),
-                    "total_samples": total,
-                    "next_offset": offset + 1000 if total > offset + 1000 else None,
-                }
-            if action == "preset":
-                name, target = payload.get("name"), number(payload.get("target"))
-                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or target is None or not 0 < target <= 350:
-                    raise ValueError("Enter a preset name and a temperature between 0 and 350 C")
-                self.engine.data["preset"] = {"name": name.strip(), "target": target}
+                row = self.engine.data["index"].get(sid)
+                name = payload.get("name")
+                if not row or row.get("ended") is None:
+                    raise ValueError("Select an archived cook")
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+                    raise ValueError("Enter a title of 1 to 100 characters")
+                # The index is authoritative for display and export. Leave the
+                # original recording (including legacy single-file stores) alone.
+                data = deepcopy(self.engine.data)
+                data["index"][sid]["name"] = name.strip()
+                await self.store.async_save(data)
+                row["name"] = name.strip()
+                self.publish()
+                return deepcopy(row)
+            if action in {"preset", "preset_save", "preset_duplicate", "preset_delete", "preset_restore"}:
+                self.engine.change_preset(action, payload)
                 await self.save()
                 self.publish()
                 return self.snapshot()
@@ -439,7 +536,10 @@ class Manager:
                 event["created"] = now
                 device = self.engine.data["devices"][event["device_id"]]
                 italian = state_value(self.hass, "input_select.bbq_language") == "Italiano"
-                message = ("TEST Cook Control: " + device["alias"]) if event["kind"] == "test" else announcement(event, device, italian)
+                unit = "F" if (state_value(self.hass, "input_select.inkbird_unit") or "").endswith("F") else "C"
+                message = (
+                    ("TEST Cook Control: " + device["alias"]) if event["kind"] == "test" else announcement(event, device, italian, unit)
+                )
                 alexa = {e.entity_id for e in er.async_get(self.hass).entities.values() if e.platform == "alexa_media"}
                 fresh_outputs = plan(self.hass, event, device, message, alexa)
                 for key in selected:
@@ -477,11 +577,40 @@ class Manager:
                 ) + device["alias"]
                 alexa = {e.entity_id for e in er.async_get(self.hass).entities.values() if e.platform == "alexa_media"}
                 self.engine.enqueue(notice, plan(self.hass, notice, device, message, alexa), now)
-            elif action == "configure":
+            elif action in {"configure", "start_dish", "finish_dish", "extend"}:
                 channel = payload.get("channel")
                 if channel not in self.engine.data["devices"][key]["channels"]:
                     raise ValueError("Unknown channel")
-                self.engine.configure(key, channel, payload.get("settings", {}), now)
+                device = self.engine.data["devices"][key]
+                config = device["channels"][channel]
+                if ("expected_session" in payload and payload["expected_session"] != device["session"]) or (
+                    "expected_generation" in payload and payload["expected_generation"] != config["generation"]
+                ):
+                    raise ValueError("This dish has changed; refresh before retrying")
+                if action == "finish_dish":
+                    self.engine.close_dish(key, channel, now)
+                elif action == "extend":
+                    hours = number(payload.get("hours", 24))
+                    if hours is None or not 1 <= hours <= 48 or not device["session"] or config.get("started") is None:
+                        raise ValueError("Select an active dish and 1 to 48 hours")
+                    deadline = now + hours * 3600
+                    if deadline <= config["expires"]:
+                        raise ValueError("Select a deadline later than the current one")
+                    config.update(expires=deadline, expiry_warned=False)
+                    row = self.engine.data["index"][device["session"]]
+                    row["expires"] = max(deadline, row.get("expires", 0))
+                    self.engine.histories[row["id"]]["summary"] = deepcopy(row)
+                    self.engine.event(key, now, "extended", channel=channel, expires=deadline)
+                else:
+                    self.engine.configure(
+                        key,
+                        channel,
+                        payload.get("settings", {}),
+                        now,
+                        payload.get("cook_name", payload.get("name", "")),
+                        payload.get("hours", 24),
+                        new_dish=action == "start_dish",
+                    )
             elif action == "rename":
                 name = payload.get("name")
                 if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
@@ -489,8 +618,10 @@ class Manager:
                 self.engine.data["devices"][key]["alias"] = name.strip()
                 self.engine.event(key, now, "renamed", name=name.strip())
             elif action == "start":
-                self.engine.start(key, now, payload.get("name", ""))
+                self.engine.start(key, now, payload.get("name", ""), payload.get("hours", 24))
             elif action == "finish":
+                if "expected_session" in payload and self.engine.data["devices"][key]["session"] != payload["expected_session"]:
+                    raise ValueError("This cook has changed")
                 sid = self.engine.finish(key, now)
                 await self.save()
                 self.engine.histories.pop(sid, None)
@@ -503,7 +634,9 @@ class Manager:
                     or self.engine.data["devices"][key]["channels"][channel]["generation"] != payload["expected_generation"]
                 ):
                     raise ValueError("That notification belongs to an older cook")
-                minutes = number(state_value(self.hass, f"input_number.bbq_{action}_minutes"))
+                minutes = self.engine.data["devices"][key]["channels"][channel].get("rest_minutes") if action == "rest" else None
+                if minutes is None:
+                    minutes = number(state_value(self.hass, f"input_number.bbq_{action}_minutes"))
                 minutes = 5 if minutes is None else minutes
                 self.engine.reminder(key, channel, action, minutes, now)
             else:
@@ -582,7 +715,20 @@ async def async_setup(hass, _config):
                 raise ValueError("Cook Control requires administrator access")
         await manager.command(call.service, dict(call.data))
 
-    for action in ("configure", "start", "finish", "rename", "rest", "snooze", "dismiss", "retry", "test"):
+    for action in (
+        "configure",
+        "start",
+        "finish",
+        "start_dish",
+        "finish_dish",
+        "extend",
+        "rename",
+        "rest",
+        "snooze",
+        "dismiss",
+        "retry",
+        "test",
+    ):
         hass.services.async_register(DOMAIN, action, service_handler)
     if hass.is_running:
         await manager.initialize()

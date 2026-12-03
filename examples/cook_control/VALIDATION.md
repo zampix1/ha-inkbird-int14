@@ -1,5 +1,30 @@
 # Cook Control Validation
 
+## Cook Control 1.3.0, 2026-12-03
+
+- The Italian preset update (`1.3.0-it.1` frontend) was installed and the
+  served modules checked against the tested bundle. The saved library was
+  compared before and after without restarting Core. The isolated browser
+  test covers all five English and Italian food labels and a personal preset
+  named "Medium Steak" in both the library and the draft wizard.
+
+- The isolated manager, dashboard and browser tests exercise two dishes on one
+  station and another on a handheld. Closing one does not close its siblings.
+  Drafts, preset changes and history reuse do not start a cook or send a device command.
+- Simulated clocks cover timeout, extension and restart; an expired cook is not
+  reported as ready. Closing or expiring a dish frees its probe, not the library.
+  Renaming a dish does not repeat a notification; a late service reply cannot
+  be attributed to a subsequent cook.
+- The legacy personal preset migrates without changing its target. Multiple
+  saved presets survive reload. Celsius and Fahrenheit browser scenarios cover
+  food targets and environmental bands. Smoke and chamber templates require
+  the operator to choose appropriate bounds, not a universal food safety target.
+- The archive fixture has 56,183 samples. Segmented paging, bounded chart data,
+  complete exports and uninterrupted real-time ticks are covered separately.
+- Delivery text and routing were verified using simulated services, not by
+  causing physical alarms or speaking on a household speaker. A replay of
+  Recorder state changes is not ground truth for detecting a real cooking stall.
+
 ## Cook Control 1.2.1 Preview, 2026-11-05
 
 - Published as a prerelease, replacing the withdrawn 1.2.0 ZIP. Real INT-14-BW and two-IHT threshold/output validation is pending

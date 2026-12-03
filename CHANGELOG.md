@@ -1,5 +1,23 @@
 # Changelog
 
+## Cook Control 1.3.0 - standalone dashboard and cooking backend
+
+- **Presets in Italian and English:** the Italian food list shows Brisket, Pollo,
+  Bistecca a cottura media, Costine di maiale and Salmone. English names stay
+  unchanged. Only built-in labels are translated; a personal preset with the
+  same name keeps its own name and target in the library and cooking wizard.
+- Save multiple personal presets, use one as a draft, or duplicate, delete and
+  restore it. Cold smoking, hot smoking and cooking chamber profiles use
+  environmental limits with an alert delay and hysteresis.
+- Track dishes independently, even on the same station. Finishing a dish or
+  reaching its configurable deadline (24 hours by default) frees only that
+  probe. HA cooking alerts are separate from physical thermometer settings.
+- Filter and reuse archived cooks. Large segmented archives now load a compact
+  overview and page full readings without blocking temperature processing.
+- [Download the Cook Control ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.3.0/inkbird-cook-control-1.3.0.zip).
+  This is **not an INT driver update**. No driver manifest, tags or HACS
+  installation steps change. The dashboard resource revision is `1.3.0-it.1`.
+
 ## Unreleased - Bluetooth Development
 
 - The development branch retains the pending INT-12-BW and INT-11I-B BLE work. It is not included in stable v0.2.11, which is built from the v0.2.10 thermometer runtime.
