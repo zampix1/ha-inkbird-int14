@@ -8,6 +8,7 @@ FRESH_SECONDS = 120
 READY_SECONDS = 30
 SAMPLE_SECONDS = 30
 DEFAULT_HOURS = 24
+BUILTIN_STEAK_SETTINGS = {"target": 54, "early_delta_c": 5}
 
 
 def duration_hours(value):
@@ -21,6 +22,7 @@ def channel_defaults(name, generation=0):
     return {
         "name": name,
         "target": 0,
+        "early_delta_c": 0,
         "armed": False,
         "generation": generation,
         "alerted": None,
@@ -45,6 +47,11 @@ def fresh(reading, now):
     return epoch is not None and -60 <= now - epoch <= FRESH_SECONDS and number(reading.get("temperature")) is not None
 
 
+def in_early_window(temperature, target, delta):
+    # Compare against a decimal Celsius threshold, e.g. 57.1 - 0.3 is 56.8.
+    return round(target - delta, 6) <= temperature < target
+
+
 def food_or_phase(device, channel, name):
     layout_name = next(c["name"] for c in device["layout"] if c["id"] == channel)
     generic = {layout_name.casefold(), f"sonda {channel}", f"probe {channel}"}
@@ -65,6 +72,9 @@ class Engine:
         self.stall_tracking = {}
         self.options = {}
         self.data.setdefault("outbox", {})
+        for preset in self.data.get("presets", []):
+            if preset.get("builtin") is True and preset["id"] == "food-steak":
+                preset.update(BUILTIN_STEAK_SETTINGS)
         for event in self.data["outbox"].values():
             for output in event["outputs"].values():
                 if output["state"] == "sending":
@@ -75,13 +85,13 @@ class Engine:
         if "presets" in self.data:
             return self.data["presets"]
         rows = [
-            {"id": f"food-{slug}", "name": name, "target": target, "profile": "food", "builtin": True}
-            for slug, name, target in (
-                ("brisket", "Beef Brisket", 93),
-                ("chicken", "Chicken", 74),
-                ("steak", "Medium Steak", 57),
-                ("ribs", "Pork Ribs", 90),
-                ("salmon", "Salmon", 52),
+            {"id": f"food-{slug}", "name": name, **settings, "profile": "food", "builtin": True}
+            for slug, name, settings in (
+                ("brisket", "Beef Brisket", {"target": 93}),
+                ("chicken", "Chicken", {"target": 74}),
+                ("steak", "Medium Steak", BUILTIN_STEAK_SETTINGS),
+                ("ribs", "Pork Ribs", {"target": 90}),
+                ("salmon", "Salmon", {"target": 52}),
             )
         ]
         for profile, name in (
@@ -171,6 +181,7 @@ class Engine:
                     channel_defaults(channel["name"]),
                 )
                 config = device["channels"][channel["id"]]
+                config.setdefault("early_delta_c", 0)
                 config.setdefault("rest_auto", True)
                 config.setdefault("rest_minutes", None)
                 config.setdefault("stall", {"enabled": None, "minutes": 45, "rate": 1, "min_temp": 40})
@@ -218,9 +229,14 @@ class Engine:
                 raise ValueError("Probe already assigned to an active dish")
             label = next(item["name"] for item in device["layout"] if item["id"] == channel)
             config = channel_defaults(label, config["generation"] + 1)
-        if set(patch) - {"name", "target", "armed", "rest_auto", "rest_minutes", "stall", "band"}:
+        if set(patch) - {"name", "target", "armed", "rest_auto", "rest_minutes", "stall", "band", "early_delta_c"}:
             raise ValueError("Unknown channel setting")
         updated = dict(patch)
+        if "early_delta_c" in patch:
+            delta = patch["early_delta_c"]
+            if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not 0 <= delta <= 40:
+                raise ValueError("Early alert must be a number from 0 to 40 C below the target")
+            updated["early_delta_c"] = round(delta, 6)
         if "band" in patch and patch["band"] is not None:
             updated["band"] = self.validate_band(patch["band"])
             if updated["band"]["source"] == "ambient" and device["model"] != "int14_bw":
@@ -230,6 +246,10 @@ class Engine:
             if value is None or not 0 <= value <= 350:
                 raise ValueError("Target must be between 0 and 350 C")
             updated["target"] = value
+        if updated.get("band", config.get("band")):
+            if updated.get("early_delta_c"):
+                raise ValueError("Early alerts apply only to food targets")
+            updated["early_delta_c"] = 0
         if "name" in patch:
             if not isinstance(patch["name"], str) or not patch["name"].strip() or len(patch["name"]) > 100:
                 raise ValueError("Enter a name of 1 to 100 characters")
@@ -281,6 +301,18 @@ class Engine:
             config.update(generation=config["generation"] + 1, alerted=None, snooze=None, rest=None)
             self.pending.pop((key, channel), None)
             self.cancel_deliveries(key, channel)
+        if changed & {"target", "early_delta_c", "armed", "band"}:
+            # Editing only the delta must not re-arm target/rest. Re-arming the same dish
+            # must not repeat a prealert already sent for its unchanged target and delta.
+            if changed & {"target", "band"} or ("early_delta_c" in changed and config.get("early_state") != "past_target"):
+                config.pop("early_state", None)
+            config.pop("early_notice_id", None)
+            if config.get("early_delta_c"):
+                config["early_since"] = now
+            else:
+                config.pop("early_since", None)
+            if "early_delta_c" in changed:
+                self.cancel_deliveries(key, channel, "early")
         if changed & {"target", "armed", "stall", "band"}:
             self.stall_tracking.pop((key, channel), None)
             config.pop("band_state", None)
@@ -327,6 +359,7 @@ class Engine:
             "ended": now,
             "outcome": reason,
             "target": c["target"],
+            "early_delta_c": c.get("early_delta_c", 0),
             "band": deepcopy(c.get("band")),
         }
         row.setdefault("dishes", []).append(dish)
@@ -470,14 +503,8 @@ class Engine:
                     changed = True
             for channel, config in device["channels"].items():
                 row = current.get(channel, {})
-                ready = bool(
-                    sid
-                    and config["armed"]
-                    and not config.get("band")
-                    and config["target"] > 0
-                    and fresh(row, now)
-                    and row["temperature"] >= config["target"]
-                )
+                food_reading = sid and config["armed"] and not config.get("band") and config["target"] > 0 and fresh(row, now)
+                ready = food_reading and row["temperature"] >= config["target"]
                 pending_key = (key, channel)
                 kind = None
                 band = config.get("band")
@@ -498,6 +525,16 @@ class Engine:
                         if config.get("rest_auto") and minutes > 0:
                             config["rest"] = now + minutes * 60
                             config["rest_source"] = "auto"
+                delta = config.get("early_delta_c", 0)
+                if food_reading and delta and row["epoch"] >= config.get("early_since", config.get("started", 0)):
+                    if ready or config["alerted"] == config["generation"]:
+                        if config.get("early_state") != "past_target":
+                            config["early_state"] = "past_target"
+                            self.cancel_deliveries(key, channel, "early")
+                            changed = True
+                    elif not config.get("early_state") and in_early_window(measured, config["target"], delta):
+                        config["early_state"] = "sent"
+                        kind = "early"
                 kinds = [kind] if kind else []
                 for reminder in ("snooze", "rest"):
                     deadline = config[reminder]
@@ -520,6 +557,8 @@ class Engine:
                         "generation": config["generation"],
                         "kind": kind,
                     }
+                    if kind == "early":
+                        notice["early_delta_c"] = delta
                     notices.append(notice)
                     self.event(key, now, "alert", notice=deepcopy(notice), channel=channel)
                     changed = True
@@ -629,7 +668,10 @@ class Engine:
         identifier = uuid4().hex
         self.data["outbox"][identifier] = {**deepcopy(notice), "id": identifier, "created": now, "outputs": outputs}
         if notice["kind"] != "test":
-            self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]["last_notice"] = identifier
+            config = self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]
+            config["last_notice"] = identifier
+            if notice["kind"] == "early":
+                config["early_notice_id"] = identifier
         protected = {c.get("last_notice") for d in self.data["devices"].values() for c in d["channels"].values()}
         removable = [
             key
@@ -641,6 +683,25 @@ class Engine:
             del self.data["outbox"][key]
         return identifier
 
+    def early_notice_current(self, event):
+        device = self.data["devices"].get(event["device_id"], {})
+        config = device.get("channels", {}).get(event["channel"], {})
+        return (
+            device.get("session") == event["session"]
+            and config.get("armed")
+            and config.get("generation") == event["generation"]
+            and config.get("early_state") == "sent"
+            and config.get("early_notice_id") == event["id"]
+        )
+
+    def early_deliverable(self, event, readings, now):
+        row = readings.get(event["device_id"], {}).get(event["channel"], {})
+        return (
+            self.early_notice_current(event)
+            and fresh(row, now)
+            and in_early_window(row["temperature"], event["target"], event["early_delta_c"])
+        )
+
     def retry(self, identifier, output_id=None):
         event = self.data["outbox"].get(identifier)
         if not event:
@@ -650,6 +711,7 @@ class Engine:
         if event["kind"] != "test" and (
             device["session"] != event["session"]
             or config["generation"] != event["generation"]
+            or (event["kind"] == "early" and not self.early_notice_current(event))
             or (not config["armed"] and event["kind"] not in {"rest", "expiry"})
         ):
             raise ValueError("That notification belongs to an older cook")
@@ -673,6 +735,7 @@ class Engine:
         for key, device in self.data["devices"].items():
             row = deepcopy(device)
             for channel, config in row["channels"].items():
+                config.setdefault("early_delta_c", 0)  # Legacy probes may not have been rediscovered yet.
                 reading = readings.get(key, {}).get(channel, {})
                 config.update(reading)
                 config["fresh"] = fresh(reading, now)
@@ -739,7 +802,8 @@ class Engine:
             row["recent"] = deepcopy((recorded or self.live_history.get(key, []))[-120:])
             result.append(row)
         return {
-            "version": "1.3.0",
+            "version": "1.4.0",
+            "capabilities": {"ha_early_alert": True, "ha_early_alert_custom": True},
             "now": now,
             "initial_device": self.data.get("initial_device"),
             "devices": result,
@@ -785,6 +849,14 @@ def announcement(notice, device, italian, unit="C"):
         temperature = temperature * 9 / 5 + 32
     value = f"{temperature:.1f}".rstrip("0").rstrip(".") if temperature is not None else ""
     degrees = ("gradi Fahrenheit" if italian else "degrees Fahrenheit") if unit == "F" else ("gradi" if italian else "degrees")
+    if notice["kind"] == "early":
+        target = notice["target"] * 9 / 5 + 32 if unit == "F" else notice["target"]
+        goal = f"{target:.1f}".rstrip("0").rstrip(".")
+        return (
+            f"{name}: preavviso, {value} {degrees}. Obiettivo: {goal} {degrees}."
+            if italian
+            else f"{name}: early alert, {value} {degrees}. Target: {goal} {degrees}."
+        )
     if notice["kind"] == "battery":
         return f"{name}: batteria bassa." if italian else f"{name}: low battery."
     if notice["kind"] == "expiry":

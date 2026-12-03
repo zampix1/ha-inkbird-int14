@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {readFile,mkdir} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {probeFigure,probeColor} from './www/inkbird-int/inkbird-cook-visuals.mjs';
 globalThis.HTMLElement=class {};
 const registry=new Map();
 globalThis.customElements={get:n=>registry.get(n),define:(n,c)=>registry.set(n,c)};
@@ -18,8 +19,11 @@ const data={devices:[device('station','Station',{
   1:dish('Costine',{reached:true,snooze:now+240,notice_id:'notice1',delivery:[{id:'ha',label:'Home Assistant',state:'error',error:'fixture'}]}),
   2:dish('Camera',{cook_name:'Affumicatore',target:0,band:{source:'ambient',low:80,high:100,delay:1,margin:1},ambient:106,band_state:'high'}),
   3:free(3),4:{...free(4),epoch:now-800,ambient_epoch:null,fresh:false,name:'Vecchio nome libero'}}),
-  device('portable','Portatile',{1:dish('Filetto',{armed:false}),2:free(2)},true)],history:[],presets:[
+  device('portable','Portatile',{1:dish('Filetto',{armed:false,cook_name:'Grigliata di famiglia in terrazza'}),2:free(2),3:{...free(3),fresh:false,epoch:null,ambient_epoch:null}},true)],history:[],presets:[
     {id:'smoke',name:'Affumicatura',profile:'cold_smoke',band:{source:'ambient',low:null,high:null,delay:2,margin:1}},
+    {id:'food-steak',name:'Medium Steak',builtin:true,profile:'food',target:57,early_delta_c:5},
+    {id:'food-chicken',name:'Chicken',builtin:true,profile:'food',target:74},
+    {id:'personal-steak',name:'Medium Steak',builtin:false,profile:'food',target:57},
     {id:'mine',name:'Mio preset',target:62},{id:'deleted',name:'Rimosso',target:62,deleted:true}]};
 const states={'input_number.bbq_rest_minutes':{state:'10'},'input_select.inkbird_unit':{state:'C'}};
 const p=Object.create(Panel.prototype);
@@ -27,9 +31,13 @@ Object.assign(p,{language:'Italiano',data:structuredClone(data),_hass:{states},c
 const before=structuredClone(p.data), html=p.renderCook();
 assert.deepEqual(before,p.data);
 assert.equal((html.match(/class="cook-dish"/g)||[]).length,3);
-for(const value of ['Pietanze in corso','Costine','Camera','Filetto','Affumicatore','Station / Sonda 1','Portatile / Punta integrata','80.0°C','106.0°C','Avviso sopra limite','Avvisi HA spenti','Trascorso','Scadenza','Libere e online (2)','Offline / senza lettura recente (1)']) assert.ok(html.includes(value),value);
-assert.doesNotMatch(html,/Vecchio nome libero|id="device"|data-setting|device_target|probe-figure|Avvia storico/);
+for(const value of ['Pietanze in corso','Costine','Camera','Filetto','Affumicatore','Station / Sonda 1','Portatile / Punta integrata','80.0°C','106.0°C','Avviso sopra limite','Avvisi HA spenti','Trascorso','Scadenza','Libere e online (2)','Offline / senza lettura recente (2)']) assert.ok(html.includes(value),value);
+assert.doesNotMatch(html,/Vecchio nome libero|id="device"|data-setting|device_target|Avvia storico/);
+assert.equal((html.match(/class="probe-figure"/g)||[]).length,7);
 const row=(di,ch)=>p.renderChannel(p.data.devices[di],p.data.devices[di].layout[ch-1]);
+assert.match(row(0,1),/INT-14-BW wireless probe/);
+assert.match(row(1,1),/IHT-2PB built-in tip/);
+assert.match(html,/IHT-2PB external probe/);
 assert.match(row(0,1),/data-cook-action="snooze"/);
 assert.match(row(0,1),/Promemoria alle/);
 assert.match(row(0,1),/data-cook-action="dismiss"/);
@@ -60,6 +68,97 @@ assert.match(p.renderCook(),/Grigliata/);assert.equal(storage.size,0);
 p.cookingDraft=null;assert.match(p.renderCook(),/Pietanze in corso/);
 console.log('PASS cooking snapshots: all dishes, free/offline probes, events, stale ambient, scoped controls, IT/EN, history and one-shot preset drafts.');
 
+async function probeGeometry(page) {
+  const expected=data.devices.flatMap(d=>d.layout.map(l=>{
+    const c=d.channels[l.id], channelName=d.id==='station'?'Sonda '+l.id:['Punta integrata','Esterna 1','Esterna 2'][l.id-1];
+    return {alias:d.alias, channelName, cook:c.cook_name||d.cook.name, number:'P'+l.id, pool:c.started?'active':c.fresh?'online':'offline',
+      svg:probeFigure(d.model,l.id,probeColor(c),d.id)};
+  }));
+  return page.evaluate(expected=>{
+    const root=window.panel.shadowRoot, issues=[], metrics=[], boxes=[], names=[], assignments=[];
+    const hosts=[...root.querySelectorAll('.dish-head,.probe-pool li')];
+    const size=b=>[b.width,b.height], tol=0.5;
+    const withinX=(a,b)=>a.left>=b.left-tol && a.right<=b.right+tol;
+    const withinY=(a,b)=>a.top>=b.top-tol && a.bottom<=b.bottom+tol;
+    const overlap=(a,b)=>Math.min(a.right,b.right)-Math.max(a.left,b.left)>tol && Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>tol;
+    const visible=(el)=>el.checkVisibility({opacityProperty:true,visibilityProperty:true});
+    const clip=(rect,el,host,what)=>{
+      if(rect.width<=0 || rect.height<=0 || !withinX(rect,{left:0,right:document.documentElement.clientWidth}) ||
+        !withinX(rect,host.getBoundingClientRect()) || !withinY(rect,host.getBoundingClientRect())) issues.push(what+' outside row/viewport');
+      for(let node=el;node;node=node.parentElement) {
+        const style=getComputedStyle(node), box=node.getBoundingClientRect();
+        if((style.overflowX!=='visible' && !withinX(rect,box)) || (style.overflowY!=='visible' && !withinY(rect,box))) {
+          issues.push(what+' clipped by '+(node.className||node.localName));break;
+        }
+      }
+    };
+    if(root.querySelectorAll('.cook-home .cook-probe').length!==expected.length) issues.push('Expected one badge per fixture channel');
+    for(const entry of expected) {
+      const {alias,channelName,cook,number,pool}=entry, name=alias+' / '+channelName;
+      const matches=hosts.filter(el=>pool==='active'
+        ? el.matches('.dish-head') && el.querySelector('.dish-assignment')?.innerText.replace(/\s+/g,' ').trim()===cook+' · '+name
+        : el.matches('.probe-pool li') && el.querySelector('b')?.innerText.trim()===channelName &&
+          el.querySelector('small')?.innerText.trim()===alias);
+      if(matches.length!==1) {issues.push(name+': expected one matching '+pool+' row, found '+matches.length);continue;}
+      const [host]=matches;
+      const labels=host.querySelectorAll(pool==='active'?'.dish-assignment':'b,small');
+      if(![...labels].every(visible)) issues.push(name+': assignment label hidden');
+      if(pool==='active') {
+        const subtitle=labels[0], style=getComputedStyle(subtitle), box=subtitle.getBoundingClientRect();
+        const font=parseFloat(style.fontSize), weight=Number(style.fontWeight);
+        if(font!==16 || weight!==600) issues.push(name+': assignment font '+font+'px/'+weight+', expected 16px/600');
+        const range=document.createRange();range.selectNodeContents(subtitle);
+        const lines=[...range.getClientRects()].filter(line=>line.width>0 && line.height>0);
+        const lineCount=new Set(lines.map(line=>Math.round(line.top))).size;
+        assignments.push({name,lineCount,font,weight});
+        if(!lineCount || (innerWidth===320 && cook==='Grigliata di famiglia in terrazza' && lineCount<2)) issues.push(name+': expected visible wrapped subtitle at 320px');
+        for(const line of lines) {
+          clip(line,subtitle,host,name+' subtitle');
+          if(!withinX(line,box) || !withinY(line,box)) issues.push(name+': subtitle line exceeds its text box');
+        }
+      }
+      if(host.querySelectorAll('.cook-probe').length!==1) {issues.push(name+': missing or ambiguous badge');continue;}
+      const actualPool=host.matches('.dish-head')?'active':host.closest('.probe-pool').parentElement.textContent.includes('Offline')?'offline':'online';
+      if(actualPool!==pool) issues.push(name+': expected '+pool+' row, found '+actualPool);
+      const badge=host.querySelector('.cook-probe'), svg=badge.querySelector('svg.probe-figure'), label=badge.querySelector('.probe-number');
+      const template=document.createElement('template');template.innerHTML=entry.svg;
+      if(badge.querySelectorAll('svg').length!==1 || !svg?.isEqualNode(template.content.firstElementChild)) issues.push(name+': original SVG missing or changed');
+      if(!svg) continue;
+      const b=badge.getBoundingClientRect(), s=svg.getBoundingClientRect();
+      metrics.push({name,badge:size(b),svg:size(s),font:label?parseFloat(getComputedStyle(label).fontSize):null});
+      if(!visible(badge) || !visible(svg) || s.width<18 || s.height<60 || !withinX(s,b) || !withinY(s,b)) issues.push(name+': artwork hidden, clipped or too small');
+      clip(b,badge,host,name+' badge');boxes.push({name,b});
+      if(badge.querySelectorAll('.probe-number').length!==1 || !label || label.closest('svg') || label.textContent.trim()!==number) {
+        issues.push(name+': expected separate '+number+' text');
+      } else {
+        const range=document.createRange();range.selectNodeContents(label);
+        const lines=[...range.getClientRects()].filter(r=>r.width>0);
+        const font=parseFloat(getComputedStyle(label).fontSize);
+        if(!visible(label) || font<16 || !lines.length) issues.push(name+': '+number+' not readable ('+font+'px)');
+        for(const line of lines) {
+          clip(line,label,host,name+' '+number);
+          if(!withinX(line,b) || !withinY(line,b) || overlap(line,s)) issues.push(name+': '+number+' outside badge or overlapping artwork');
+        }
+      }
+      // Text ranges reflect wrapped name lines, unlike a flex item's larger border box.
+      const walker=document.createTreeWalker(host,NodeFilter.SHOW_TEXT);
+      for(let node=walker.nextNode();node;node=walker.nextNode()) {
+        if(badge.contains(node) || !node.textContent.trim() || !visible(node.parentElement)) continue;
+        const range=document.createRange();range.selectNodeContents(node);
+        for(const line of range.getClientRects()) {clip(line,node.parentElement,host,name+' name');names.push({name,line});}
+      }
+    }
+    for(const [i,{name,b}] of boxes.entries()) {
+      for(const other of boxes.slice(i+1)) if(overlap(b,other.b)) issues.push(name+' overlaps badge '+other.name);
+      for(const other of names) if(overlap(b,other.line)) issues.push(name+' overlaps name '+other.name);
+    }
+    for(const key of ['badge','svg']) if(metrics.some(m=>m[key].some((v,i)=>Math.abs(v-metrics[0][key][i])>tol))) {
+      issues.push(key+' dimensions differ: '+metrics.map(m=>m.name+' '+m[key].join('x')).join('; '));
+    }
+    return {width:innerWidth,metrics,assignments,issues};
+  },expected);
+}
+
 async function browserTests() {
   const {chromium}=await import(process.env.COOK_PLAYWRIGHT?pathToFileURL(process.env.COOK_PLAYWRIGHT):'playwright');
   const browser=await chromium.launch({headless:true,...(process.env.COOK_BROWSER?{executablePath:process.env.COOK_BROWSER}:{})});
@@ -84,11 +183,26 @@ async function browserTests() {
       await import('/inkbird-cook-panel.js');
       const p=window.panel=document.createElement('inkbird-cook-card');
       window.requests=[];
-      p._hass={states,callWS:async message=>{
+      window.services=[];
+      p._hass={states,callService:async(domain,service,payload)=>{
+        window.services.push({domain,service,payload});
+        if(window.failPhysical) throw new Error('Rejected physical fixture');
+        states[payload.entity_id].state=String(payload.value);
+      },callWS:async message=>{
         window.requests.push(message);
         if(window.failOnce){window.failOnce=false;throw new Error('Rejected fixture');}
         const updated=structuredClone(p.data), {action,payload}=message;
         const device=updated.devices.find(x=>x.id===payload.device_id);
+        if(window.applyCook && ['configure','start_dish'].includes(action)) {
+          const c=device.channels[payload.channel];
+          Object.assign(c,payload.settings,{started:c.started??Date.now()/1000,generation:c.generation+1});
+          if(!device.cook) device.cook={id:'new-session',name:payload.name};
+          if(window.remapOnSave) {
+            const l=device.layout.find(l=>l.id===payload.channel);
+            l.control_entities=['number.replaced_probe_'+l.id+'_advance_command'];
+            states[l.control_entities[0]]={state:'7'};
+          }
+        }
         if(action==='finish_dish') Object.assign(device.channels[payload.channel],{started:null,armed:false,rest:null,snooze:null,generation:4});
         if(action==='finish') {device.session=null;device.cook=null;}
         return updated;
@@ -101,9 +215,12 @@ async function browserTests() {
     const row=(device,probe)=>page.locator('article[data-device="'+device+'"][data-probe="'+probe+'"]');
     const requests=()=>page.evaluate(()=>window.requests);
     const latest=async()=>{const r=(await requests()).at(-1);assert.equal(r.type,'inkbird_cook_control/command');return r;};
-    const snap=async(name)=>{
+    const snap=async(name,region)=>{
       const x=process.argv.find(a=>a.startsWith('--screenshots='));
-      if(x){const dir=resolve(x.slice('--screenshots='.length));await mkdir(dir,{recursive:true});await page.screenshot({path:join(dir,name+'.png'),fullPage:true});}
+      if(!x) return;
+      const dir=resolve(x.slice('--screenshots='.length));await mkdir(dir,{recursive:true});
+      const path=join(dir,name+'.png');
+      if(region) await region.screenshot({path});else await page.screenshot({path,fullPage:true});
     };
     async function layout() {
       const bad=await page.evaluate(()=>{
@@ -113,8 +230,27 @@ async function browserTests() {
         }).map(el=>el.textContent || el.outerHTML);
       }); assert.deepEqual(bad,[],'Visible controls fit their viewport');
     }
-    await layout();await snap('overview-desktop');
-    for(const width of [390,320]){await page.setViewportSize({width,height:844});await layout();if(width===390)await snap('overview-mobile');}
+    const probeIssues=[];
+    let desktopSize;
+    for(const width of [1180,390,320]) {
+      await page.setViewportSize({width,height:width===1180?850:844});await layout();
+      const report=await probeGeometry(page);
+      assert.equal(report.width,width);
+      if(report.issues.length) {
+        probeIssues.push(...report.issues.map(issue=>width+'px: '+issue));
+        console.error(width+'px probe geometry:',report.issues);
+      } else {
+        const m=report.metrics[0];
+        const dimensions={badge:m.badge,svg:m.svg};
+        if(width===1180) desktopSize=dimensions;
+        if(desktopSize) assert.deepEqual(dimensions,desktopSize,width+'px: retain desktop probe and SVG dimensions');
+        console.log('PASS '+width+'px: '+report.metrics.length+' probe badges '+m.badge.join('x')+', SVGs '+m.svg.join('x')+', minimum number font '+Math.min(...report.metrics.map(m=>m.font))+'px');
+        console.log('PASS '+width+'px: '+report.assignments.length+' active subtitles at 16px/600; lines: '+report.assignments.map(a=>a.lineCount).join(', '));
+      }
+      await snap(width===1180?'overview-desktop':width===390?'overview-mobile':'overview-mobile-320');
+      await snap('free-probes-'+width,page.locator('.probe-availability'));
+      if(width===320) await snap('active-assignment-320',row('portable','1').locator('.dish-head'));
+    }
     const rib=row('station','1'),cam=row('station','2'),steak=row('portable','1');
     assert.equal(await rib.locator('.delivery').isVisible(),false);
     await rib.locator('[data-section^="delivery:"] summary').click();assert.equal(await rib.locator('.delivery').isVisible(),true);
@@ -172,8 +308,275 @@ async function browserTests() {
     await action('cancel').click();assert.equal((await requests()).length,previous);
     await page.evaluate(()=>{window.panel.config={history:true};window.panel.openDraft({name:'Da storico',device_id:'portable',channel:'2',target:52});window.panel.config={};window.panel.render(true);});
     assert.equal(await fld('dish').inputValue(),'Da storico');assert.equal(await fld('event').inputValue(),'Da storico');await action('cancel').click();
+    await alertTests(page,{action,fld,row,requests,latest,snap});
+    assert.deepEqual(probeIssues,[],'Probe geometry regressions');
     assert.deepEqual(errors,[]);assert.deepEqual(denied,[]);console.log('PASS offline browser: 1180/390/320 px, atomic wizard, failed retry, per-dish actions and reminder timers, scoped close, concurrent edit and history reuse.');
   } finally {await browser.close();}
+}
+async function alertTests(page,{action,fld,row,requests,latest,snap}) {
+  const entity=n=>'number.station_probe_'+n+'_advance_command';
+  const reset=async(options={})=>page.evaluate(({data,options})=>{
+    const p=window.panel;
+    p.data=data;p.cookingDraft=null;p.error='';p.language=options.language||'Italiano';
+    if(options.modern!==false) p.data.capabilities={ha_early_alert:true,...(options.custom?{ha_early_alert_custom:true}:{})};
+    const station=data.devices[0], states=p._hass.states;
+    states['input_select.inkbird_unit'].state=options.unit||'C';
+    for(const l of station.layout) {
+      l.control_entities=['number.station_probe_'+l.id+'_advance_command'];
+      states[l.control_entities[0]]={state:l.id==='3'?'7':'18'};
+    }
+    if(options.unavailable) states[station.layout[options.unavailable-1].control_entities[0]].state='unavailable';
+    if(options.early!=null) station.channels[1].early_delta_c=options.early;
+    if(options.target!=null) station.channels[1].target=options.target;
+    if(options.newSession) {station.cook=null;station.session=null;station.channels[1].armed=false;station.channels[1].started=null;}
+    window.requests=[];window.services=[];window.failOnce=false;window.failPhysical=false;window.remapOnSave=false;window.applyCook=true;
+    p.render(true);
+  },{data,options});
+  const setup=async()=>{
+    await action('new').click();await fld('event').fill('Cena');await fld('dish').fill('Arrosto');await action('next').click();
+    await fld('assignment').selectOption('["station","3"]');await fld('target').fill('57');
+  };
+  const services=()=>page.evaluate(()=>window.services);
+  const write=(n,value)=>({domain:'number',service:'set_value',payload:{entity_id:entity(n),value}});
+  const checkNoWrites=async()=>{assert.deepEqual(await requests(),[]);assert.deepEqual(await services(),[]);};
+  const review=page.locator('.cook-review');
+  const ha=fld('early_delta_c'), hw=fld('prealarm'), link=fld('linked');
+
+  for(const [language,message] of [['Italiano','Disponibile dopo il riavvio di Home Assistant'],['English','Available after Home Assistant restarts']]) {
+    await reset({modern:false,language});await setup();
+    const alerts=page.locator('fieldset').filter({has:fld('armed')});
+    const status=alerts.getByText(message);
+    assert.equal(await ha.count(),0,language+': legacy HA must not display a disabled Off selector');
+    assert.equal(await status.isVisible(),true,language+': show restart status in HA alerts');
+    await snap('ha-legacy-'+(language==='Italiano'?'it':'en'),alerts);
+    const interactive='input,button,select,option,textarea,[role=combobox],[role=switch]';
+    assert.equal(await status.evaluate((el,selector)=>!!(el.closest(selector)||el.querySelector(selector)),interactive),false);
+    assert.equal(await link.count(),0);assert.equal(await hw.inputValue(),'');
+    await fld('armed').uncheck();assert.equal(await ha.count(),0);
+    await fld('armed').check();await checkNoWrites();
+    await action('next').click();await action('submit').click();
+    assert.equal('early_delta_c' in (await latest()).payload.settings,false);assert.deepEqual(await services(),[]);
+  }
+
+  await reset();await page.evaluate(()=>window.panel.openDraft({name:'Dal preset',target:57,device_id:'station',channel:'3',
+    early_delta_c:20,prealarm:{raw:36},linked:true}));
+  await action('next').click();assert.equal(await ha.inputValue(),'0');assert.equal(await hw.inputValue(),'');assert.equal(await link.isChecked(),false);
+  await action('next').click();await action('submit').click();
+  assert.equal('early_delta_c' in (await latest()).payload.settings,false);assert.deepEqual(await services(),[]);
+
+  await reset({unit:'F',language:'English'});await action('edit',row('portable','1')).click();
+  assert.equal(await hw.count(),0);assert.equal(await link.count(),0);assert.equal(await ha.count(),0,'Unarmed HA has no early alert selector');
+  await fld('armed').check();assert.equal(await ha.isEnabled(),true);
+  assert.equal(await ha.evaluate(el=>el.localName),'select','Original HA capability retains its five-choice selector');
+  assert.equal(await page.locator('[data-early-slider]').count(),0);
+  assert.deepEqual(await ha.locator('option').allTextContents(),['Disabled','18 °F','36 °F','54 °F','72 °F']);
+  await ha.selectOption('20');await snap('ha-capable-en',page.locator('fieldset').filter({has:ha}));await action('submit').click();
+  assert.deepEqual((await latest()).payload.settings,{armed:true,early_delta_c:20});assert.deepEqual(await services(),[]);
+  await action('edit',row('portable','1')).click();assert.equal(await ha.inputValue(),'20','Reopened HA edit preserves the 36 °F lead as 20 °C');
+  await action('cancel').click();
+  await action('edit',row('station','2')).click();
+  assert.equal(await hw.count(),0);assert.equal(await ha.count(),0);await action('cancel').click();
+
+  await reset();
+  for(const offset of [10,20,30,40,0]) {
+    await action('edit',row('station','1')).click();assert.equal(await ha.isEnabled(),true);
+    await ha.selectOption(String(offset));await action('submit').click();
+    assert.deepEqual((await latest()).payload.settings,{early_delta_c:offset});
+    await action('edit',row('station','1')).click();assert.equal(await ha.inputValue(),String(offset),'Reopen saved offset '+offset);
+    await action('cancel').click();
+  }
+  assert.deepEqual(await services(),[],'Independent HA edits must not change thermometer settings');
+
+  await reset({early:20});await action('edit',row('station','1')).click();
+  assert.equal(await ha.inputValue(),'20');assert.equal(await hw.inputValue(),'');assert.equal(await link.isChecked(),false);
+  await action('submit').click();await checkNoWrites();
+  await action('edit',row('station','1')).click();await hw.selectOption('54');await action('submit').click();
+  assert.deepEqual(await requests(),[]);assert.deepEqual(await services(),[write(1,54)]);
+  await action('edit',row('station','1')).click();await hw.selectOption('54');await action('submit').click();
+  assert.deepEqual(await requests(),[]);assert.deepEqual(await services(),[write(1,54)],'unchanged physical setting is not rewritten');
+  await action('edit',row('station','1')).click();await link.check();await ha.selectOption('0');await action('submit').click();
+  assert.deepEqual((await latest()).payload.settings,{early_delta_c:0});assert.deepEqual(await services(),[write(1,54),write(1,0)]);
+
+  await reset();await setup();await hw.selectOption('72');await fld('role').selectOption('band');
+  assert.equal(await hw.count(),0);await fld('role').selectOption('core');assert.equal(await hw.inputValue(),'');
+  await link.check();await fld('assignment').selectOption('["portable","2"]');assert.equal(await link.count(),0);
+  await fld('assignment').selectOption('["station","3"]');assert.equal(await link.isChecked(),false);assert.equal(await hw.inputValue(),'');
+  await link.check();await link.uncheck();assert.equal(await hw.inputValue(),'');
+  await hw.selectOption('36');await action('back').click();await fld('preset').selectOption('mine');await action('next').click();
+  assert.equal(await hw.inputValue(),'');assert.equal(await link.isChecked(),false);await action('cancel').click();await checkNoWrites();
+
+  await reset({newSession:true});await setup();await ha.selectOption('10');await link.check();await action('next').click();
+  assert.match(await review.innerText(),/47\.0°C/);assert.match(await review.innerText(),/10 °C prima/);assert.match(await review.innerText(),/Solo anticipi/);
+  await checkNoWrites();await page.evaluate(()=>window.failOnce=true);await action('submit').click();
+  assert.match(await page.getByRole('alert').innerText(),/Rejected fixture/);assert.deepEqual(await services(),[]);
+  await page.evaluate(()=>window.failPhysical=true);await action('submit').click();
+  assert.match(await page.getByRole('alert').innerText(),/Cottura salvata in HA.*non confermato.*Rejected physical/);
+  assert.equal(await action('submit').count(),0);assert.equal((await requests()).length,2);
+  const start=await latest();assert.equal(start.payload.settings.target,57);assert.equal(start.payload.settings.early_delta_c,10);
+  assert.deepEqual(await services(),[write(3,18)]);
+  await page.evaluate(()=>window.failPhysical=false);await action('edit',row('station','3')).click();
+  assert.equal(await link.isChecked(),false);assert.equal(await hw.inputValue(),'');assert.equal(await ha.inputValue(),'10');
+  await hw.selectOption('18');await action('submit').click();assert.equal((await requests()).length,2);
+  assert.deepEqual(await services(),[write(3,18),write(3,18)]);
+
+  await reset();await setup();await link.check();await ha.selectOption('40');
+  assert.match(await page.locator('.cook-form').innerText(),/obiettivo della pietanza.*Il termometro usa il proprio obiettivo/);
+  await fld('armed').uncheck();assert.equal(await link.count(),0);assert.equal(await hw.inputValue(),'');
+  await action('next').click();await action('submit').click();
+  assert.equal('early_delta_c' in (await latest()).payload.settings,false);assert.deepEqual(await services(),[]);
+
+  await reset();await setup();await link.check();await ha.selectOption('30');await action('next').click();
+  assert.match(await review.innerText(),/Avviso a 27\.0°C/);assert.match(await review.innerText(),/30 °C prima/);
+  await action('submit').click();assert.equal((await latest()).payload.settings.early_delta_c,30);
+  assert.deepEqual(await services(),[write(3,54)]);
+
+  await reset();await setup();await ha.selectOption('10');await hw.selectOption('72');await action('next').click();
+  assert.match(await review.innerText(),/47\.0°C/);assert.match(await review.innerText(),/40 °C prima/);
+  await page.evaluate(()=>window.panel._hass.states['number.station_probe_3_advance_command'].state='36');
+  await action('submit').click();assert.match(await page.getByRole('alert').innerText(),/cambiati/);await checkNoWrites();
+  await action('back').click();await hw.selectOption('');await hw.selectOption('72');await action('next').click();await action('submit').click();
+  assert.equal((await latest()).payload.settings.early_delta_c,10);assert.deepEqual(await services(),[write(3,72)]);
+
+  await reset({unavailable:4});await setup();assert.equal(await hw.isDisabled(),true);assert.equal(await link.count(),0);
+  await ha.selectOption('10');await action('next').click();await action('submit').click();
+  assert.equal((await latest()).payload.settings.early_delta_c,10);assert.deepEqual(await services(),[]);
+  await reset();await setup();await link.check();await ha.selectOption('30');await action('next').click();
+  await page.evaluate(()=>window.panel.data.devices[0].channels[3].generation++);
+  await action('submit').click();assert.match(await page.getByRole('alert').innerText(),/cambiati/);await checkNoWrites();
+  await reset();await setup();await hw.selectOption('72');await action('next').click();
+  await page.evaluate(()=>window.remapOnSave=true);await action('submit').click();
+  assert.match(await page.getByRole('alert').innerText(),/Cottura salvata in HA.*non confermato/);
+  assert.equal((await latest()).action,'start_dish');assert.equal(await action('submit').count(),0);assert.deepEqual(await services(),[]);
+  console.log('PASS mocked prealarms: legacy and capable HA, both units, independent and linked offsets, draft resets, stale identity and partial saves.');
+  await customAlertTests(page,{reset,action,fld,row,requests,services,checkNoWrites,write});
+}
+
+async function customAlertTests(page,{reset,action,fld,row,requests,services,checkNoWrites,write}) {
+  const enabled=fld('early_enabled'),number=fld('early_temp'),slider=page.locator('[data-early-slider]'),preview=page.locator('[data-early-preview]');
+  const edit=()=>action('edit',row('station','1')).click(), submit=action('submit'), link=fld('linked'), physical=fld('prealarm');
+  const value=el=>el.evaluate(node=>node.valueAsNumber);
+  const saved=()=>page.evaluate(()=>({target:window.panel.data.devices[0].channels[1].target,
+    early:window.panel.data.devices[0].channels[1].early_delta_c,presets:window.panel.data.presets}));
+  const begin=async(unit='C',early=5)=>{
+    await reset({custom:true,target:54,early,unit,language:'English'});
+    await page.evaluate(()=>{window.earlyEvents=[];});await edit();
+    assert.equal(await enabled.count(),1,'Custom capability: expected the HA early alert checkbox');
+    assert.equal(await enabled.getAttribute('type'),'checkbox');
+    assert.equal(await enabled.isChecked(),early>0,'Hydration must respect the saved delta');
+  };
+  const pair=async(expected)=>{
+    assert.equal(await value(number),expected,'Number must show the absolute notice temperature');
+    assert.equal(await value(slider),expected,'Slider must show the same temperature before blur or submit');
+  };
+  const slide=async(n)=>slider.evaluate((el,n)=>{
+    el.value=String(n);el.dispatchEvent(new Event('input',{bubbles:true}));
+  },n);
+  const committed=async(expected,physicalWrites=[])=>{
+    const calls=await requests();
+    assert.equal(calls.length,1,'One explicit save must emit only one cook command');
+    assert.equal(calls[0].type,'inkbird_cook_control/command');
+    assert.equal(calls[0].action,'configure');assert.equal(calls[0].payload.device_id,'station');assert.equal(calls[0].payload.channel,'1');
+    const patch=calls[0].payload.settings;
+    assert.deepEqual(Object.keys(patch),['early_delta_c'],'Edit must not patch the base target, other settings or presets');
+    assert.ok(Number.isFinite(patch.early_delta_c) && Math.abs(patch.early_delta_c-expected)<0.001,
+      'Expected Celsius delta '+expected+', received '+patch.early_delta_c);
+    assert.deepEqual(await services(),physicalWrites);
+    assert.deepEqual(await saved(),{target:54,early:patch.early_delta_c,presets:data.presets});
+  };
+  await page.evaluate(()=>{
+    const root=window.panel.shadowRoot;
+    for(const type of ['input','change']) root.addEventListener(type,event=>{
+      if(event.target.matches('[data-draft="early_enabled"],[data-draft="early_temp"],[data-early-slider]')) window.earlyEvents.push(type);
+    },true);
+  });
+
+  for(const [unit,target,min,max,initial,displayed,delta] of [
+    ['C',54,14,53.9,49,48,6],['F',129.2,57.2,129.1,120.2,118.3,(129.2-118.3)/1.8],
+  ]) {
+    await begin(unit);assert.equal(await value(fld('target')),target);
+    assert.equal(await number.getAttribute('type'),'number');assert.equal(await slider.getAttribute('type'),'range');
+    for(const control of [number,slider]) {
+      assert.equal(await control.isVisible(),true);assert.equal(await control.isEnabled(),true);
+      assert.deepEqual(await control.evaluate(el=>[el.min,el.max,el.step].map(v=>v===''?null:Number(v))),[min,max,0.1]);
+    }
+    await page.evaluate(()=>window.panel.render(true));await pair(initial);await checkNoWrites();
+    assert.deepEqual(await page.evaluate(()=>window.earlyEvents),[],'Hydration and forced rendering must not emit input/change events');
+    const snapshot=await saved(),expectedPreview=displayed.toFixed(1)+'°'+unit;
+    await number.fill('');await number.pressSequentially(String(displayed));
+    await pair(displayed);assert.equal(await number.evaluate(el=>el.matches(':focus')),true,'Typing a decimal must retain focus');
+    assert.ok(await page.evaluate(()=>window.earlyEvents.includes('input')),'Event observer must see real user input');
+    assert.ok((await preview.innerText()).includes(expectedPreview),'Number input preview: '+expectedPreview);
+    await slide(max);await pair(max);await slide(min);await pair(min);
+    await slide(displayed);await pair(displayed);assert.ok((await preview.innerText()).includes(expectedPreview),'Slider input preview: '+expectedPreview);
+    await fld('target').fill(String(target+2));await pair(displayed);
+    assert.ok((await preview.innerText()).includes(expectedPreview),'Changing target must preserve the absolute notice temperature');
+    assert.equal(Number(await slider.getAttribute('max')),max+2);
+    await fld('target').fill(String(target));
+    assert.deepEqual(await saved(),snapshot,'Draft input must not mutate channel or presets');
+    await checkNoWrites();await submit.click();await committed(delta);
+    await edit();await pair(displayed);await action('cancel').click();
+  }
+  await begin('C',0);await enabled.check();await pair(49);await checkNoWrites();
+  await number.fill('48');await submit.click();await committed(6);
+  await begin();await enabled.uncheck();await checkNoWrites();await submit.click();await committed(0);
+
+  await begin();await number.fill('48');await fld('target').fill('56');await pair(48);await checkNoWrites();
+  await submit.click();
+  assert.deepEqual((await requests()).map(r=>[r.action,r.payload.settings]),[['configure',{target:56,early_delta_c:8}]]);
+  assert.deepEqual(await services(),[]);assert.deepEqual((await saved()).presets,data.presets);
+
+  // A partial exponent is native badInput, not a coerced zero or a valid saved temperature.
+  for(const [unit,bad] of [['C',''],['C','e'],['C','13.9'],['C','54'],['C','55'],['F','57.1'],['F','129.2']]) {
+    await begin(unit);await number.fill('');
+    if(bad==='e') {await number.press('e');assert.equal(await number.evaluate(el=>el.validity.badInput),true);}
+    else if(bad) await number.fill(bad);
+    if(await submit.isEnabled()) await submit.click();
+    await checkNoWrites();assert.equal(await number.isVisible(),true,'Invalid '+unit+' notice '+JSON.stringify(bad)+' must not close the editor');
+    assert.equal((await saved()).early,5);await action('cancel').click();
+  }
+  for(const [unit,temp,nearDelta,allowed] of [['C',43.9,10.1,[10,20,30,40]],['F',111.1,18.1/1.8,[18,36,54,72]]]) {
+    await begin(unit,10);
+    assert.deepEqual(await physical.locator('option').evaluateAll(options=>options.map(o=>o.value)),['','0','18','36','54','72']);
+    await link.check();await number.fill(String(temp));await pair(temp);
+    assert.ok(!await link.count() || !await link.isChecked(),'A noncanonical HA lead must detach the physical intent');
+    assert.equal(await physical.inputValue(),'','Do not retain a rounded physical setting');
+    // Option text in the closed physical dropdown is not a visible explanation.
+    const explanation=await page.locator('.cook-form').evaluate(form=>{
+      const walker=document.createTreeWalker(form,NodeFilter.SHOW_TEXT),text=[];
+      for(let node=walker.nextNode();node;node=walker.nextNode()) {
+        const el=node.parentElement;
+        if(!el.closest('select,option,datalist,style,script') && el.checkVisibility({opacityProperty:true,visibilityProperty:true})) text.push(node.textContent);
+      }
+      return text.join(' ');
+    });
+    for(const n of allowed) assert.match(explanation,new RegExp('\\b'+n+'\\b'),'Explain available thermometer leads in '+unit);
+    await checkNoWrites();await submit.click();await committed(nearDelta);
+  }
+  await begin('C',10);await link.check();await slide(34);await pair(34);assert.equal(await link.isChecked(),true);
+  await checkNoWrites();await submit.click();await committed(20,[write(1,36)]);
+
+  for(const source of ['picker','seed']) for(const id of ['food-steak','personal-steak','food-chicken']) {
+    await reset({custom:true,language:'English'});
+    const preset=data.presets.find(p=>p.id===id);
+    if(source==='picker') {
+      await action('new').click();await fld('preset').selectOption(id);
+    } else {
+      // The library handoff carries the ID, not the backend's early-alert descriptor.
+      await page.evaluate(seed=>window.panel.openDraft(seed),{preset_id:id,name:preset.name,target:preset.target});
+    }
+    await action('next').click();assert.equal(await enabled.isChecked(),id==='food-steak',source+' preset '+id);
+    if(id==='food-steak') {
+      await pair(52);await checkNoWrites();await action('next').click();await submit.click();
+      assert.deepEqual((await requests()).map(r=>[r.action,r.payload.settings.early_delta_c]),[['start_dish',5]]);
+    } else {await action('cancel').click();await checkNoWrites();}
+    assert.deepEqual(await services(),[]);assert.deepEqual((await saved()).presets,data.presets);
+  }
+  await reset({custom:true,language:'English'});
+  await page.evaluate(()=>{delete window.panel.data.presets.find(p=>p.id==='food-steak').early_delta_c;});
+  await action('new').click();await fld('preset').selectOption('food-steak');await action('next').click();
+  assert.equal(await enabled.isChecked(),false,'The descriptor, not a hardcoded ID or display name, supplies the preset default');
+  await action('cancel').click();await checkNoWrites();
+  console.log('PASS custom HA early alert: absolute C/F inputs, preview and bounds, preset descriptors, HA-only deltas and exact physical linking.');
 }
 if(process.argv.includes('--browser')) await browserTests();
 

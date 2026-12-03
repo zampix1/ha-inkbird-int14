@@ -458,6 +458,12 @@ class Manager:
                 if job is None:
                     return
                 event, key, output = job
+                # A queued or retried prealert can become obsolete while a speaker is busy.
+                if event["kind"] == "early" and not self.engine.early_deliverable(event, self.readings, time.time()):
+                    output.update(state="cancelled", error=None)
+                    await self.save()
+                    self.publish()
+                    continue
                 output.update(state="sending", attempts=output["attempts"] + 1)
                 await self.save()
                 self.publish()
@@ -558,6 +564,9 @@ class Manager:
                 return self.snapshot()
             if key not in self.engine.data["devices"]:
                 raise ValueError("Unknown thermometer")
+            if action == "start" and "settings" in payload:
+                # A start with per-dish settings must identify a probe; plain start is recording-only.
+                action = "start_dish"
             if action == "test":
                 device = self.engine.data["devices"][key]
                 notice = {

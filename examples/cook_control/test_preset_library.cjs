@@ -33,7 +33,7 @@ window.addEventListener('location-changed',()=>{
 document.body.append(panel);
 </script>`;
 
-test('preset library: real edits, reload, search, trash, Fahrenheit band and unarmed wizard handoff', async () => {
+test('preset library: bilingual library and wizard groups, personal edits, trash and unarmed handoff', async () => {
   const browser=await chromium.launch({channel:process.env.CHROMIUM_CHANNEL||undefined});
   try {
     const page=await browser.newPage({viewport:{width:390,height:844},serviceWorkers:'block'});
@@ -65,10 +65,21 @@ test('preset library: real edits, reload, search, trash, Fahrenheit band and una
       panel.hass={...h,states:{...h.states,'input_select.bbq_language':{state:language}}};
     },lang);
     const original=JSON.stringify(data.presets);
+    const libraryGroups=()=>page.locator('[data-library-group]').evaluateAll(groups=>groups.map(group=>[
+      group.querySelector('h2').textContent, Array.from(group.querySelectorAll('[data-library-id]'),row=>row.dataset.libraryId),
+    ]));
+    const expectedGroups=(language,personal)=>[
+      [language==='Italiano'?'I miei preset':'My presets',personal],
+      [language==='Italiano'?'Preset delle pietanze':'Food presets',['food-brisket','food-chicken','food-steak','food-ribs','food-salmon']],
+      [language==='Italiano'?'Affumicatura e camera di cottura':'Smoking and cooking chamber',['process-cold_smoke','process-hot_smoke','process-chamber']],
+    ];
     assert.deepEqual(await foodLabels(),['Brisket','Pollo','Bistecca a cottura media','Costine di maiale','Salmone']);
     const personalSteak=await item('Medium Steak').getAttribute('data-library-id');
     assert.notEqual(personalSteak,'food-steak');
+    const initialPersonal=['legacy-custom',personalSteak];
+    assert.deepEqual(await libraryGroups(),expectedGroups('Italiano',initialPersonal));
     await inLanguage('English');
+    assert.deepEqual(await libraryGroups(),expectedGroups('English',initialPersonal));
     assert.deepEqual(await foodLabels(),['Beef Brisket','Chicken','Medium Steak','Pork Ribs','Salmon']);
     await inLanguage('Italiano');
     assert.equal(await item('Medium Steak').getAttribute('data-library-id'),personalSteak);
@@ -85,6 +96,7 @@ test('preset library: real edits, reload, search, trash, Fahrenheit band and una
     await field('name').fill('Cena B');
     await act('save-as');
     await item('Cena B').waitFor();
+    const cenaB=await item('Cena B').getAttribute('data-library-id');
     await act('edit',item('Cena'));
     await field('name').fill('Cena A');
     await act('save');
@@ -97,9 +109,12 @@ test('preset library: real edits, reload, search, trash, Fahrenheit band and una
     await act('delete',item('Cena A'));
     await item('Cena A').waitFor({state:'detached'});
     await act('trash');
+    assert.deepEqual(await libraryGroups(),[['Cestino',[id]]]);
     await act('restore',item('Cena A'));
     await item('Tomahawk').waitFor();
     assert.equal(await item('Cena A').getAttribute('data-library-id'),id);
+    await act('delete',item('Cena A (copia)'));
+    await item('Cena A (copia)').waitFor({state:'detached'});
     await act('edit', item('Camera di cottura'));
     assert.equal(await field('low').inputValue(),'');
     assert.equal(await field('high').inputValue(),'');
@@ -113,6 +128,10 @@ test('preset library: real edits, reload, search, trash, Fahrenheit band and una
     await item('Camera <test>').waitFor();
     const processBand={source:'temperature',low:80,high:100,delay:4,margin:2};
     assert.deepEqual(data.presets.find(p=>p.name==='Camera <test>').band,processBand);
+    const camera=await item('Camera <test>').getAttribute('data-library-id');
+    const activePersonal=[...initialPersonal,id,cenaB,camera];
+    assert.deepEqual(await libraryGroups(),expectedGroups('Italiano',activePersonal));
+    const beforeHandoff=JSON.stringify(data.presets);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     // The library requires no registered probes. Register one only to let the wizard choose an assignment.
     await page.evaluate(()=>{
@@ -131,11 +150,22 @@ test('preset library: real edits, reload, search, trash, Fahrenheit band and una
     assert.equal(draft.margin,'3.6');
     assert.equal(stored,null);
     const choice=page.getByRole('combobox',{name:'Preset',exact:true});
+    const wizardGroups=()=>choice.locator('optgroup').evaluateAll(groups=>groups.map(group=>[
+      group.label,Array.from(group.children,option=>option.value),
+    ]));
+    for (const language of ['English','Italiano']) {
+      await inLanguage(language);
+      assert.deepEqual(await wizardGroups(),expectedGroups(language,activePersonal));
+      assert.deepEqual(await choice.locator(':scope > option').evaluateAll(options=>options.map(o=>o.value)),['']);
+      assert.equal(await choice.inputValue(),camera);
+      assert.equal(await choice.locator(`option[value="${personalSteak}"]`).textContent(),'Medium Steak');
+    }
     await choice.selectOption('food-steak');
     assert.equal(await page.getByRole('textbox',{name:'Pietanza o fase'}).inputValue(),'Bistecca a cottura media');
     await choice.selectOption(personalSteak);
     assert.equal(await page.getByRole('textbox',{name:'Pietanza o fase'}).inputValue(),'Medium Steak');
     assert.equal(commands.length,writes);
+    assert.equal(JSON.stringify(data.presets),beforeHandoff);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
 });

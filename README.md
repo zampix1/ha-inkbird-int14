@@ -27,7 +27,7 @@ Use your **INT-14-BW and IHT-2PB thermometers together**. Each keeps its own foo
 
 **Keep the cook, not just the current temperature.** Start a named session, then revisit its graph, target changes and alerts in History. Download readings as CSV or the full session as JSON. Archives stay in HA, independently of Recorder cleanup.
 
-**[Download Cook Control 1.3.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.3.0/inkbird-cook-control-1.3.0.zip)** · [Install guide](examples/cook_control/README.md) · [Guida italiana](examples/cook_control/README.it.md). Includes the English and Italian preset library. Personal names are never translated.
+**[Download Cook Control 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip)** · [Install guide](examples/cook_control/README.md) · [Guida italiana](examples/cook_control/README.it.md). Choose when HA should give you a heads-up: for a 54 °C steak, enter 48 °C to be notified six degrees before the target. This does not change the thermometer's own alarm.
 
 Start with working thermometer entities. The ZIP contains the optional Cook Control backend, YAML package and dashboard files; the cards do not need button-card, card-mod or mini-graph-card. **HACS installs the thermometer integration, not this separate bundle.** Keep your working driver and install just the Cook Control ZIP. The backend currently requires an administrator HA account.
 

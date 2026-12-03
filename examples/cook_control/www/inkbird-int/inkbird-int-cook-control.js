@@ -1,5 +1,5 @@
-import './inkbird-cook-panel.js?v=1.3.0-it.1';
-import './inkbird-cook-settings.mjs?v=1.3.0';
+import './inkbird-cook-panel.js?v=1.4.0';
+import './inkbird-cook-settings.mjs?v=1.4.0';
 
 class InkbirdIntCookControl extends HTMLElement {
   static getCreateSuggestions(){return {title:'Inkbird Cook Control',icon:'mdi:grill'};}

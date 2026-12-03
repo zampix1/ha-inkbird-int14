@@ -1,7 +1,7 @@
-import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,series,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.3.0';
-import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.3.0-it.1';
-import {physicalRows,testsView} from './inkbird-cook-equipment.mjs?v=1.3.0';
-import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.3.0-it.1';
+import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,series,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.0';
+import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.0';
+import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.0';
+import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.0';
 
 const style = `
 :host{display:block;color:var(--primary-text-color);font:14px system-ui;letter-spacing:0;max-width:1400px;margin:0 auto;padding:12px 20px 28px}
@@ -84,7 +84,7 @@ class CookPanel extends HTMLElement {
     if(!force && this.cookingPage && this.shadowRoot.activeElement?.closest('.cook-form'))return;
     if(!force&&!this.cookingPage&&this.shadowRoot.activeElement?.matches('input:not([type=checkbox]),select')){if(d&&!this.config.presets)this.refreshLive(d);return;}
     const rows=this.config.device&&d?physicalRows(this._hass,d,(en,it)=>this.t(en,it)):null;
-    const physicalStamp=rows?JSON.stringify([d.id,this.language,this.backendStatus,this.data.devices.map(x=>[x.id,x.alias]),rows]):null;
+    const physicalStamp=rows?JSON.stringify([d.id,this.unit,this.language,this.backendStatus,this.data.devices.map(x=>[x.id,x.alias]),rows,d.layout.map(l=>prealarmControl(this._hass,d,l))]):null;
     if(!force&&rows&&physicalStamp===this.physicalStamp&&this.shadowRoot.querySelector('.native-device')){this.refreshLive(d);this.shadowRoot.querySelectorAll('hui-entities-card').forEach(card=>{card.hass=this._hass;});return;}
     this.physicalStamp=physicalStamp;
     this.renderedDevice=d?.id;
@@ -122,17 +122,24 @@ class CookPanel extends HTMLElement {
     return `<p class="muted">${e(link&&!['unavailable','unknown'].includes(link)?link:this.t('Connection unknown','Connessione non nota'))} &middot; ${age===null?this.t('No local packet','Nessun pacchetto locale'):age+' s '+this.t('ago','fa')}${base||raw?' &middot; '+(base?this.t('Base battery','Batteria base'):this.t('Battery level','Livello batteria'))+': '+batteryText:''}</p>`;
   }
   renderDevice(d){
-    const t=(en,it)=>this.t(en,it), rows=physicalRows(this._hass,d,t);
-    const advanced=(key,host,items)=>items.length?`<details data-section="native" ${this.openCards?.has(key+':native')?'open':''}><summary>${t('Advanced device controls','Controlli avanzati del dispositivo')}</summary><div ${host}></div></details>`:'';
+    const t=(en,it)=>this.t(en,it);
+    const lead=l=>{
+      const current=prealarmControl(this._hass,d,l);
+      if(!current)return '';
+      const choices=prealarmChoices(t,this.unit), known=choices.some(([v])=>v===current.raw);
+      const placeholder=known?'':`<option value="" selected disabled>${current.raw===null?t('Unavailable','Non disponibile'):t('Nonstandard device value','Valore non standard della base')}</option>`;
+      const ready=prealarmReady(this._hass,d);
+      return `<label class="field">${t('Thermometer: warn me before the target','Termometro: avvisami prima dell’obiettivo')}<select data-prealarm="${e(l.id)}" ${!ready||this.leadPending?'disabled':''}>${placeholder}${choices.map(([v,label])=>`<option value="${v}" ${v===current.raw?'selected':''}>${e(label)}</option>`).join('')}</select></label>${current.raw!==null&&!ready?'<small>'+t('Waiting for the other probe values.','In attesa dei valori delle altre sonde.')+'</small>':''}`;
+    };
     return `<div class="toolbar"><label>${t('Thermometer','Termometro')} <select id="device">${this.data.devices.map(x=>`<option value="${e(x.id)}" ${x.id===d.id?'selected':''}>${e(x.alias)}</option>`).join('')}</select></label><button class="icon" id="rename" title="${t('Rename thermometer','Rinomina termometro')}" aria-label="${t('Rename thermometer','Rinomina termometro')}"><ha-icon icon="mdi:pencil-outline"></ha-icon></button></div>
       <h2>${e(d.alias)}</h2><p>${t('These are the thermometer readings and physical controls, not the Home Assistant cooking alerts.','Qui trovi letture e comandi del termometro, non gli avvisi di cottura di Home Assistant.')}</p>
-      <div class="connection-live">${this.renderConnection(d)}</div><div class="native-device"></div>${advanced('undefined','data-native-advanced',rows.advanced)}
-      <div class="grid">${d.layout.map(layout=>`<section class="device-detail" data-channel="${e(layout.id)}"><h3>${e(this.channelName(d,layout,{name:layout.name}))}</h3><div data-native-channel="${e(layout.id)}"></div>${advanced(layout.id,'data-advanced-channel="'+e(layout.id)+'"',rows.probes[layout.id].advanced)}</section>`).join('')}</div>`;
+      <div class="connection-live">${this.renderConnection(d)}</div><div class="native-device"></div>
+      <div class="grid">${d.layout.map(layout=>`<section class="device-detail" data-channel="${e(layout.id)}"><h3>${e(this.channelName(d,layout,{name:layout.name}))}</h3><div data-native-channel="${e(layout.id)}"></div>${lead(layout)}</section>`).join('')}</div>`;
   }
   renderTests(){return testsView(this.data,(en,it)=>this.t(en,it),this.openCards,this.busy);}
   async mountNative(d,rows){
-    const hosts=[['.native-device',rows.device],['[data-native-advanced]',rows.advanced]];
-    for(const layout of d.layout)hosts.push([`[data-native-channel="${layout.id}"]`,rows.probes[layout.id].device],[`[data-advanced-channel="${layout.id}"]`,rows.probes[layout.id].advanced]);
+    const hosts=[['.native-device',rows.device]];
+    for(const layout of d.layout)hosts.push([`[data-native-channel="${layout.id}"]`,rows.probes[layout.id]]);
     // Capture hosts before awaiting helpers: a quick device switch must not mount stale controls.
     const mounts=hosts.map(([selector,entities])=>[this.shadowRoot.querySelector(selector),entities]).filter(([host,entities])=>host&&entities.length);
     let helpers;
@@ -215,6 +222,19 @@ class CookPanel extends HTMLElement {
     return parts.map(e).join(' &middot; ');
   }
   bind(d){
+    if(this.config.device && d)this.shadowRoot.querySelectorAll('select[data-prealarm]').forEach(el=>{
+      const l=d.layout.find(row=>String(row.id)===el.dataset.prealarm), before=prealarmControl(this._hass,d,l);
+      el.onchange=async()=>{
+        if(this.leadPending||el.disabled||!el.value||this.selected()?.id!==d.id)return;
+        const now=prealarmControl(this._hass,d,l);
+        if(now?.entity!==before.entity||now.raw!==before.raw){this.error=this.t('Reading changed. Select again.','Lettura cambiata. Ripeti la scelta.');this.render(true);return;}
+        this.leadPending=true;this.error='';
+        const raw=Number(el.value);
+        try{this.render(true);await writePrealarm(this._hass,d,l,raw);}
+        catch(err){this.error=err.message||String(err);}
+        finally{this.leadPending=false;this.render(true);}
+      };
+    });
     const select=this.shadowRoot.querySelector('#device');if(select)select.onchange=()=>this.select(select.value);
     const rename=this.shadowRoot.querySelector('#rename');if(rename)rename.onclick=()=>{const name=prompt(this.t('Thermometer name','Nome termometro'),d.alias);if(name?.trim())this.act('rename',{device_id:d.id,name});};
     this.shadowRoot.querySelectorAll('[data-test]').forEach(el=>el.onclick=()=>{

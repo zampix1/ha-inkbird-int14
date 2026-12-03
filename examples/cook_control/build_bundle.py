@@ -10,12 +10,22 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 WEB = "www/inkbird-int"
 BACKEND = "custom_components/inkbird_cook_control"
 ENTRY = "inkbird-int-cook-control.js"
-UI_REVISION = f"{VERSION}-it.1"
-REVISED_MODULES = {"inkbird-cook-panel.js", "inkbird-cooking.mjs", "inkbird-cook-presets.mjs"}
+UI_REVISION = VERSION
+MODULE_PINS = {
+    ENTRY: UI_REVISION,
+    "inkbird-cook-panel.js": UI_REVISION,
+    "inkbird-cooking.mjs": UI_REVISION,
+    "inkbird-cook-visuals.mjs": VERSION,
+    "inkbird-cook-presets.mjs": VERSION,
+    "inkbird-cook-equipment.mjs": VERSION,
+    "inkbird-cook-session.mjs": VERSION,
+    "inkbird-cook-settings.mjs": VERSION,
+    "inkbird-int-cook-model.mjs": VERSION,
+}
 RESOURCE = f"/local/inkbird-int/{ENTRY}?v={UI_REVISION}"
 BASE = {
     "packages/inkbird_bbq.yaml": "packages/inkbird_bbq.yaml",
@@ -80,9 +90,12 @@ def files(root=ROOT):
             # Only static, same-directory ES imports are supported by this bundle.
             for spec in module_requests(code):
                 match = re.fullmatch(r"\./(inkbird-[a-z0-9-]+\.m?js)\?v=([a-z0-9.-]+)", spec)
-                if not match or match[2] != (UI_REVISION if match[1] in REVISED_MODULES else VERSION):
+                if not match or match[2] != MODULE_PINS.get(match[1]):
                     raise ValueError(f"Expected bundled local import with pinned revision in {source}: {spec}")
                 todo.append(f"{WEB}/{match[1]}")
+    missing = {f"{WEB}/{name}" for name in MODULE_PINS} - entries.keys()
+    if missing:
+        raise ValueError(f"Missing pinned UI modules in bundle: {sorted(missing)}")
     return entries
 
 
