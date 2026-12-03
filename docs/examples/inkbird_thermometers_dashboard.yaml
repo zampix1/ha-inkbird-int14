@@ -1,0 +1,184 @@
+# Standalone Home Assistant dashboard. Replace every example_* entity ID.
+# See ../inkbird_dashboard.md. Remove the views and rows for hardware you do not own.
+title: Inkbird thermometers
+views:
+  - title: Overview
+    path: overview
+    icon: mdi:thermometer-lines
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: tile
+            entity: sensor.example_int14_active_transport
+            name: Station transport
+          - type: tile
+            entity: sensor.example_int14_base_battery
+            name: Station battery
+          - type: history-graph
+            title: Station food temperatures
+            hours_to_show: 3
+            entities:
+              - entity: sensor.example_int14_probe_1_internal_temperature
+                name: Probe 1
+              - entity: sensor.example_int14_probe_2_internal_temperature
+                name: Probe 2
+              - entity: sensor.example_int14_probe_3_internal_temperature
+                name: Probe 3
+              - entity: sensor.example_int14_probe_4_internal_temperature
+                name: Probe 4
+      - type: grid
+        cards:
+          - type: tile
+            entity: binary_sensor.example_iht2pb_data_fresh
+            name: Handheld data fresh
+          - type: tile
+            entity: sensor.example_iht2pb_data_age
+            name: Handheld data age
+          - type: history-graph
+            title: Handheld temperatures
+            hours_to_show: 3
+            entities:
+              - entity: sensor.example_iht2pb_built_in_temperature
+                name: Built-in tip
+              - entity: sensor.example_iht2pb_external_1_temperature
+                name: Wired 1
+              - entity: sensor.example_iht2pb_external_2_temperature
+                name: Wired 2
+  - title: INT-14-BW
+    path: int-14-bw
+    icon: mdi:grill
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: entities
+            title: Probe 1
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_probe_1_internal_temperature
+                name: Food (tip)
+              - entity: sensor.example_int14_probe_1_ambient_temperature
+                name: Chamber (head)
+              - entity: sensor.example_int14_probe_1_battery
+                name: Battery
+          - type: entities
+            title: Probe 2
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_probe_2_internal_temperature
+                name: Food (tip)
+              - entity: sensor.example_int14_probe_2_ambient_temperature
+                name: Chamber (head)
+              - entity: sensor.example_int14_probe_2_battery
+                name: Battery
+      - type: grid
+        cards:
+          - type: entities
+            title: Probe 3
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_probe_3_internal_temperature
+                name: Food (tip)
+              - entity: sensor.example_int14_probe_3_ambient_temperature
+                name: Chamber (head)
+              - entity: sensor.example_int14_probe_3_battery
+                name: Battery
+          - type: entities
+            title: Probe 4
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_probe_4_internal_temperature
+                name: Food (tip)
+              - entity: sensor.example_int14_probe_4_ambient_temperature
+                name: Chamber (head)
+              - entity: sensor.example_int14_probe_4_battery
+                name: Battery
+      - type: grid
+        cards:
+          - type: history-graph
+            title: Chamber temperatures at the probe heads
+            hours_to_show: 3
+            entities:
+              - entity: sensor.example_int14_probe_1_ambient_temperature
+                name: Probe 1 head
+              - entity: sensor.example_int14_probe_2_ambient_temperature
+                name: Probe 2 head
+              - entity: sensor.example_int14_probe_3_ambient_temperature
+                name: Probe 3 head
+              - entity: sensor.example_int14_probe_4_ambient_temperature
+                name: Probe 4 head
+      - type: grid
+        cards:
+          - type: entities
+            title: Station
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_base_temperature
+                name: Base temperature
+              - entity: sensor.example_int14_base_battery
+                name: Base battery
+  - title: IHT-2PB
+    path: iht-2pb
+    icon: mdi:thermometer-probe
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: entities
+            title: Probes
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_iht2pb_built_in_temperature
+                name: Built-in tip
+              - entity: sensor.example_iht2pb_external_1_temperature
+                name: Wired 1
+              - entity: sensor.example_iht2pb_external_2_temperature
+                name: Wired 2
+      - type: grid
+        cards:
+          - type: entities
+            title: Handheld
+            show_header_toggle: false
+            entities:
+              - entity: binary_sensor.example_iht2pb_data_fresh
+                name: Data fresh
+              - entity: sensor.example_iht2pb_data_age
+                name: Data age
+  - title: Diagnostics
+    path: diagnostics
+    icon: mdi:stethoscope
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: entities
+            title: Station connection
+            state_color: true
+            show_header_toggle: false
+            entities:
+              - entity: sensor.example_int14_active_transport
+                name: Active transport
+              - entity: binary_sensor.example_int14_ble_connected
+                name: BLE connected
+              - entity: sensor.example_int14_last_ble_error
+                name: Last BLE error
+      - type: grid
+        cards:
+          - type: entities
+            title: Handheld status
+            state_color: true
+            show_header_toggle: false
+            entities:
+              - entity: binary_sensor.example_iht2pb_data_fresh
+                name: Data fresh
+              - entity: sensor.example_iht2pb_data_age
+                name: Data age
+              - entity: sensor.example_iht2pb_battery_raw_level
+                name: Battery (raw level, not percent)
+              - entity: sensor.example_iht2pb_battery_report_quality
+                name: Battery reading quality
