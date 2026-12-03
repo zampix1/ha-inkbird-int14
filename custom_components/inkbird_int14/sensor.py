@@ -11,7 +11,8 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_NAME, DOMAIN
-from .models import TemperatureChannel
+from .entity_cleanup import supported_diagnostic_sensor_keys
+from .models import MODEL_INT11S_B, TemperatureChannel
 
 BATTERY_STALE_SECONDS = 6 * 60 * 60
 
@@ -46,8 +47,10 @@ async def async_setup_entry(
         if runtime.profile.supports_base_temperature:
             entities.append(Int14BaseTempSensor(runtime, base_name))
         entities.append(Int14BaseBatterySensor(runtime, base_name))
+    diagnostic_keys = supported_diagnostic_sensor_keys(runtime.profile, (description.key for description in BASE_DIAGNOSTIC_DESCRIPTIONS))
     for description in BASE_DIAGNOSTIC_DESCRIPTIONS:
-        entities.append(Int14BaseDiagnosticValueSensor(runtime, base_name, description))
+        if description.key in diagnostic_keys:
+            entities.append(Int14BaseDiagnosticValueSensor(runtime, base_name, description))
     async_add_entities(entities)
 
 
@@ -494,6 +497,8 @@ class Int14BaseBatterySensor(Int14SensorBase):
     def __init__(self, runtime, base_name: str) -> None:
         super().__init__(runtime, base_name)
         self._attr_unique_id = f"{runtime.address}_base_battery"
+        if runtime.profile.key == MODEL_INT11S_B:
+            self._attr_name = "Case Battery"
 
     @property
     def available(self) -> bool:

@@ -11,6 +11,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_NAME, DOMAIN
+from .entity_cleanup import base_state_keys, probe_state_keys
 
 
 @dataclass(frozen=True)
@@ -59,18 +60,6 @@ BASE_STATES = [
     StateDescription("device_over_low_temp_alarm", "Device Over Low Temperature Alarm", "problem"),
 ]
 
-DERIVED_PROBE_STATE_KEYS = {"battery_report_suspect"}
-DERIVED_BASE_STATE_KEYS = {
-    "ble_enabled",
-    "ble_connected",
-    "cloud_enabled",
-    "cloud_available",
-    "battery_data_stale",
-    "battery_report_suspect",
-    "base_battery_report_suspect",
-    "probe_battery_report_suspect",
-}
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -81,19 +70,13 @@ async def async_setup_entry(
     base_name = entry.data[CONF_NAME]
     entities: list[BinarySensorEntity] = []
     if runtime.profile.has_live_runtime_data:
-        probe_states = (
-            PROBE_STATES
-            if runtime.profile.supports_protocol_state
-            else [description for description in PROBE_STATES if description.key in DERIVED_PROBE_STATE_KEYS]
-        )
+        probe_keys = probe_state_keys(runtime.profile)
+        probe_states = [description for description in PROBE_STATES if description.key in probe_keys]
         for probe_layout in runtime.profile.probe_layout:
             for description in probe_states:
                 entities.append(Int14ProbeStateBinarySensor(runtime, base_name, probe_layout.index, description))
-    base_states = (
-        BASE_STATES
-        if runtime.profile.supports_protocol_state
-        else [description for description in BASE_STATES if description.key in DERIVED_BASE_STATE_KEYS]
-    )
+    base_keys = base_state_keys(runtime.profile)
+    base_states = [description for description in BASE_STATES if description.key in base_keys]
     for description in base_states:
         entities.append(Int14BaseStateBinarySensor(runtime, base_name, description))
     async_add_entities(entities)

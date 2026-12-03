@@ -36,6 +36,7 @@ from .protocol import (
     build_unit_command,
 )
 from .runtime import Int14Runtime
+from .sensor import BASE_DIAGNOSTIC_DESCRIPTIONS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -461,7 +462,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.data.get(CONF_REQUEST_INIT_ON_CONNECT, True),
     )
     registry = er.async_get(hass)
-    obsolete_ids = {unique_id.casefold() for unique_id in obsolete_profile_unique_ids(runtime.address, runtime.profile)}
+    obsolete_ids = {
+        unique_id.casefold()
+        for unique_id in obsolete_profile_unique_ids(
+            runtime.address,
+            runtime.profile,
+            diagnostic_keys=(description.key for description in BASE_DIAGNOSTIC_DESCRIPTIONS),
+        )
+    }
     removed_count = 0
     for entity_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
         if entity_entry.unique_id.casefold() not in obsolete_ids:

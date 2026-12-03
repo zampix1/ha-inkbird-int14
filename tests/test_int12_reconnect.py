@@ -100,9 +100,10 @@ def test_missing_scanner_device_waits_for_real_ha_discovery(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_disconnect_callback_wakes_long_poll_and_old_session_is_isolated(monkeypatch):
+@pytest.mark.parametrize("model", ["int12_bw", "int11s_b"])
+def test_disconnect_callback_wakes_long_poll_and_old_session_is_isolated(monkeypatch, model):
     async def scenario():
-        runtime, ns, _ = _runtime(monkeypatch)
+        runtime, ns, _ = _runtime(monkeypatch, model)
         first, second = _client(), _client()
         ns["establish_connection"].side_effect = [first, second]
         await runtime._connect()
@@ -126,9 +127,10 @@ def test_disconnect_callback_wakes_long_poll_and_old_session_is_isolated(monkeyp
     asyncio.run(scenario())
 
 
-def test_continuous_session_polls_without_twenty_second_cutoff(monkeypatch):
+@pytest.mark.parametrize("model", ["int12_bw", "int11s_b"])
+def test_continuous_session_polls_without_twenty_second_cutoff(monkeypatch, model):
     async def scenario():
-        runtime, ns, _ = _runtime(monkeypatch)
+        runtime, ns, _ = _runtime(monkeypatch, model)
         client = _client()
         intervals = []
         calls = []
@@ -151,7 +153,10 @@ def test_continuous_session_polls_without_twenty_second_cutoff(monkeypatch):
         ns["asyncio"] = SimpleNamespace(wait_for=wait_for, TimeoutError=TimeoutError)
         await runtime._listen(client)
         assert intervals == [7, 7, 7, 7]
-        assert calls == [(ns["LIVE_UUID"], ns["STATE_UUID"], ns["BATTERY_UUID"])] * 4
+        expected = (ns["LIVE_UUID"], ns["BATTERY_UUID"])
+        if model == "int12_bw":
+            expected = (ns["LIVE_UUID"], ns["STATE_UUID"], ns["BATTERY_UUID"])
+        assert calls == [expected] * 4
         client.disconnect.assert_not_awaited()
 
     asyncio.run(scenario())
@@ -161,7 +166,7 @@ def test_stalled_fallback_read_exits_session_for_recovery(monkeypatch):
     async def scenario():
         runtime, ns, _ = _runtime(monkeypatch)
         runtime.ble_poll_seconds = 0.001
-        ns["INT12_READ_TIMEOUT_SECONDS"] = 0.01
+        ns["CONTINUOUS_GATT_READ_TIMEOUT_SECONDS"] = 0.01
         cancelled = asyncio.Event()
 
         async def stalled(*args):
@@ -258,16 +263,17 @@ def test_cancellation_stops_loop_and_releases_connection_lock(monkeypatch, stage
 
 
 @pytest.mark.parametrize("stage", ["subscribe", "disconnect"])
-def test_stalled_setup_or_cleanup_is_bounded_and_retries(monkeypatch, stage):
+@pytest.mark.parametrize("model", ["int12_bw", "int11s_b"])
+def test_stalled_setup_or_cleanup_is_bounded_and_retries(monkeypatch, stage, model):
     async def scenario():
-        runtime, ns, _ = _runtime(monkeypatch)
+        runtime, ns, _ = _runtime(monkeypatch, model)
         client = _client()
         runtime._connect = AsyncMock(return_value=client)
         runtime._subscribe = AsyncMock()
         runtime._listen = AsyncMock()
         runtime._sleep_or_mode_change = AsyncMock(side_effect=asyncio.CancelledError)
-        ns["INT12_SUBSCRIBE_TIMEOUT_SECONDS"] = 0.01
-        ns["INT12_DISCONNECT_TIMEOUT_SECONDS"] = 0.01
+        ns["BLE_SESSION_SETUP_TIMEOUT_SECONDS"] = 0.01
+        ns["BLE_DISCONNECT_TIMEOUT_SECONDS"] = 0.01
         cancelled = asyncio.Event()
 
         async def stalled(*args):
@@ -445,5 +451,49 @@ def test_int14_still_has_a_timed_session_and_int12e_keeps_existing_reads(monkeyp
         ns["asyncio"] = SimpleNamespace(sleep=AsyncMock())
         await runtime._listen(client)
         runtime._read_values.assert_awaited_once_with(client, (ns["LIVE_UUID"], ns["BATTERY_UUID"]))
+
+    asyncio.run(scenario())
+
+
+def test_int11s_direct_reads_update_temperatures_in_app_order_and_batteries(monkeypatch):
+    async def scenario():
+        runtime, ns, _ = _runtime(monkeypatch, "int11s_b")
+        protocol = runpy.run_path(str(COMPONENT / "protocol.py"))
+        ns["parse_multisensor_temperature_payload"] = protocol["parse_multisensor_temperature_payload"]
+        ns["parse_int11s_battery_payload"] = protocol["parse_int11s_battery_payload"]
+        client = _client()
+        client.read_gatt_char = AsyncMock(
+            side_effect=[
+                bytes.fromhex("2E25 E727 2E25 0327 A128 2E03 28"),
+                bytes.fromhex("6264000000"),
+                bytes.fromhex("9623 9126 6824 1426 9623 2E03 27"),
+                bytes.fromhex("6158000000"),  # Simulated battery change after the captured sample.
+                bytes(15),
+                bytes(2),
+            ]
+        )
+        client.write_gatt_char = AsyncMock()
+        client.start_notify = AsyncMock()
+        channels = runtime.profile.probe_layout[0].live_temperature_channels
+        assert [channel.live_entity_key for channel in channels] == ["food_1", "food_2", "food_3", "food_4", "ambient"]
+
+        def readings():
+            return [runtime.data[f"probe_1_{channel.data_key}_f_tenths"] for channel in channels]
+
+        await runtime._subscribe(client)
+        assert readings() == [1040, 1022, 999, 952, 814]
+        assert runtime.data["base_temp_f_tenths"] is None
+        assert (runtime.data["base_power"], runtime.data["probe_1_battery"]) == (98, 100)
+        assert runtime.data["battery_report_quality"] == "fresh"
+        await runtime._request_init_on_client(client)
+        assert readings() == [911, 987, 975, 932, 814]
+        assert (runtime.data["base_power"], runtime.data["probe_1_battery"]) == (97, 88)
+        await runtime._request_init_on_client(client)
+        assert readings() == [911, 987, 975, 932, 814]
+        assert (runtime.data["base_power"], runtime.data["probe_1_battery"]) == (97, 88)
+
+        assert [call.args for call in client.read_gatt_char.await_args_list] == [(ns["LIVE_UUID"],), (ns["BATTERY_UUID"],)] * 3
+        client.start_notify.assert_not_awaited()
+        client.write_gatt_char.assert_not_awaited()
 
     asyncio.run(scenario())

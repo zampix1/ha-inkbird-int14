@@ -134,7 +134,7 @@ def test_actual_native_numbers_do_not_promote_a_profile_to_normal_cook_writes(ke
     hass.services.async_call.assert_not_called()
 
 
-@pytest.mark.parametrize("key", ["int14s_bw", "int12e_bw", "int11i_b"])
+@pytest.mark.parametrize("key", ["int14s_bw", "int12e_bw", "int11i_b", "int11s_b"])
 def test_read_only_probe_does_not_inherit_stale_hardware_state_claims(key):
     p = PROFILES[key]
     _, hass, ns = registered(
