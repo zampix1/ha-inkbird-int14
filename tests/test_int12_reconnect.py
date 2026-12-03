@@ -43,6 +43,7 @@ def _runtime(monkeypatch, model="int12_bw"):
         asyncio=asyncio,
         time=time,
         logging=logging,
+        HomeAssistantError=RuntimeError,
         BleakClient=Mock(),
         BLEDevice=Mock(return_value=object()),
         establish_connection=AsyncMock(),
@@ -518,5 +519,61 @@ def test_int11s_retries_settings_after_a_handshake_failure(monkeypatch):
         assert runtime._int11s_settings_client is client
         assert runtime.data["int11s_settings_stage"] == "ready"
         assert runtime.data["int11s_settings_error"] is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("confirm_timeout", [False, True])
+def test_int11s_settings_read_timeout_recovers_without_replaying_write(monkeypatch, confirm_timeout):
+    async def scenario():
+        runtime, ns, _ = _runtime(monkeypatch, "int11s_b")
+        protocol = runpy.run_path(str(COMPONENT / "protocol.py"))
+        ns["build_int11s_settings_command"] = protocol["build_int11s_settings_command"]
+        runtime._client = runtime._int11s_settings_client = client = _client()
+        client.write_gatt_char = AsyncMock()
+        client.services = SimpleNamespace(get_characteristic=Mock(return_value=SimpleNamespace(max_write_without_response_size=50)))
+        runtime.int11s_food_target_c, runtime.int11s_pre_alert_c = 67.22, 5
+        runtime._int11s_next_settings_attempt = asyncio.get_running_loop().time() + 30
+        food = bytes.fromhex("020110c43bc43b0a079bf90a6b")
+        ambient = bytes.fromhex("021000000000000a079bf90a6b")
+        reads = [(food, ambient, 9)] if confirm_timeout else []
+        runtime._read_int11s_settings = AsyncMock(side_effect=[*reads, TimeoutError()])
+        assert runtime.int11s_settings_available
+
+        with pytest.raises(RuntimeError, match="Could not confirm"):
+            await runtime.write_int11s_settings(target_c=35)
+        assert not runtime.int11s_settings_available
+        assert runtime.int11s_food_target_c is runtime.int11s_pre_alert_c is None
+        assert client.write_gatt_char.await_count == int(confirm_timeout)
+
+        async def authenticate_and_read(_client):
+            # The case can already have applied the write even when the reply timed out.
+            runtime.int11s_food_target_c = 35 if confirm_timeout else 67.22
+            runtime.int11s_pre_alert_c = 5
+
+        runtime._init_int11s_settings = AsyncMock(side_effect=authenticate_and_read)
+        async with runtime._int11s_settings_lock:
+            await runtime._try_int11s_settings(client)
+        assert runtime.int11s_settings_available
+        runtime._init_int11s_settings.assert_awaited_once_with(client)
+        assert client.write_gatt_char.await_count == int(confirm_timeout)
+
+    asyncio.run(scenario())
+
+
+def test_int11s_manual_snapshot_waits_for_settings_lock(monkeypatch):
+    async def scenario():
+        runtime, _, _ = _runtime(monkeypatch, "int11s_b")
+        runtime._client = client = _client()
+        runtime._read_initial_values = AsyncMock()
+
+        async with runtime._int11s_settings_lock:
+            snapshot = asyncio.create_task(runtime.request_init())
+            await asyncio.sleep(0)
+            assert not snapshot.done()
+            runtime._read_initial_values.assert_not_awaited()
+
+        await snapshot
+        runtime._read_initial_values.assert_awaited_once_with(client)
 
     asyncio.run(scenario())
