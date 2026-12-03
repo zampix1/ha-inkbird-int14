@@ -1,5 +1,5 @@
 // Probe illustration adapted from the existing MIT-licensed Cook Control theme.
-import {escape,formatTemperature,displayTemperature} from './inkbird-cook-session.mjs?v=1.2.1';
+import {escape,formatTemperature,displayTemperature} from './inkbird-cook-session.mjs?v=1.3.0';
 
 export function probeColor(channel){
   if(!channel.fresh||!channel.armed)return '#88988d';

@@ -1,8 +1,10 @@
 """Optional dashboard contracts. Fixtures are not physical hardware tests."""
 
+import json
 import math
 import re
 import runpy
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -266,7 +268,14 @@ def test_bundle_is_reproducible_and_has_no_household_or_development_files(tmp_pa
     builder["build"](second)
     assert first.read_bytes() == second.read_bytes()
     with ZipFile(first) as archive:
-        assert len(archive.namelist()) == 20
+        assert len(set(archive.namelist())) == len(archive.namelist())
+        assert not any(set(Path(name).parts) & {".storage", "__pycache__", "tests", ".git"} for name in archive.namelist())
+        assert {
+            "www/inkbird-int/inkbird-cooking.mjs",
+            "www/inkbird-int/inkbird-cook-presets.mjs",
+            "www/inkbird-int/inkbird-cook-settings.mjs",
+            "www/inkbird-int/inkbird-cook-equipment.mjs",
+        } <= set(archive.namelist())
         assert set(archive.namelist()) == set(builder["FILES"].values()) | {"cook-control/LICENSE.integration"}
         for filename in archive.namelist():
             assert ".." not in Path(filename).parts
@@ -277,3 +286,69 @@ def test_bundle_is_reproducible_and_has_no_household_or_development_files(tmp_pa
                 r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b",
             ):
                 assert not re.search(private_pattern, content)
+        config = tmp_path / "isolated-config"
+        untouched = config / "packages" / "unrelated.yaml"
+        untouched.parent.mkdir(parents=True)
+        untouched.write_text("# existing package", encoding="utf-8")
+        for name in archive.namelist():
+            assert (config / name).resolve().is_relative_to(config)
+        archive.extractall(config)
+        assert untouched.read_text(encoding="utf-8") == "# existing package"
+        assert (config / "cook-control/dashboard.yaml").is_file()
+        assert builder["RESOURCE"] in (config / "cook-control/README.it.md").read_text(encoding="utf-8")
+        assert builder["RESOURCE"] in (config / "cook-control/README.md").read_text(encoding="utf-8")
+        backend = config / builder["BACKEND"]
+        for module in backend.glob("*.py"):
+            compile(module.read_bytes(), str(module), "exec")
+        assert json.loads((backend / "manifest.json").read_bytes())["version"] == builder["VERSION"]
+        entry = (config / builder["WEB"] / builder["ENTRY"]).as_uri()
+        (config / "package.json").write_text('{"type":"module"}')
+        subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            globalThis.HTMLElement=class {};
+            const registry=new Map();
+            globalThis.customElements={get:k=>registry.get(k),define:(k,c)=>registry.set(k,c)};
+            globalThis.window={};
+            await import(process.argv[1]);
+            const result=await registry.get('ll-strategy-dashboard-inkbird-cook-control').generate({},{states:{}});
+            if(result.views[1].title!=='Physical thermometers'||!registry.has('inkbird-cook-settings'))process.exit(1);
+        """,
+                entry,
+            ],
+            check=True,
+            cwd=config,
+        )
+
+
+def test_module_discovery_only_follows_real_static_declarations():
+    builder = runpy.run_path(str(ROOT / "examples/cook_control/build_bundle.py"))
+    code = """
+        const label = t('From', 'Data inizio');
+        const html = `Choose from ','. Examples:
+        import './private.mjs';
+        export {x} from './another-private.js';`;
+        // import './comment.js';
+        /* export * from './comment.mjs'; */
+        import './first.js';
+        import {x,
+          y} from './second.mjs';
+        export * from './third.mjs';
+        throw Error('A build must not execute a module');
+    """
+    assert builder["module_requests"](code) == ("./first.js", "./second.mjs", "./third.mjs")
+
+
+@pytest.mark.parametrize("spec", ["../private.js", "https://invalid.example/a.js", "./inkbird-cook-panel.js?v=old"])
+def test_module_discovery_rejects_non_release_dependencies(tmp_path, spec):
+    builder = runpy.run_path(str(ROOT / "examples/cook_control/build_bundle.py"))
+    web, backend = tmp_path / builder["WEB"], tmp_path / builder["BACKEND"]
+    web.mkdir(parents=True)
+    backend.mkdir(parents=True)
+    (backend / "__init__.py").write_text("")
+    (web / builder["ENTRY"]).write_text(f"import {spec!r};")
+    with pytest.raises(ValueError, match="Expected bundled local import"):
+        builder["files"](tmp_path)

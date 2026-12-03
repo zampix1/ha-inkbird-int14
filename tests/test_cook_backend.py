@@ -105,6 +105,40 @@ def test_temperature_conversion_and_invalid_values():
     assert ns["temperature"](hass, "sensor.missing") is None
 
 
+def test_iht_freshness_uses_each_temperature_epoch_not_other_channels_or_settings():
+    descriptor = device("handheld")
+    descriptor["epochs"] = ["sensor.device_epoch"]
+    hass, ns = boundary(
+        {
+            "sensor.device_epoch": ("1299", {}),
+            "sensor.test_handheld_1": ("25", {"temperature_update_epoch": 1000}),
+            "sensor.test_handheld_2": ("30", {"temperature_update_epoch": 1290}),
+            "sensor.test_handheld_3": ("28", {"temperature_update_epoch": None}),
+        }
+    )
+    manager = ns["Manager"](hass)
+    manager.engine.discover([descriptor])
+    manager.read()
+    channels = manager.engine.snapshot(manager.readings, 1300)["devices"][0]["channels"]
+    assert not channels["1"]["fresh"]
+    assert channels["2"]["fresh"]
+    assert not channels["3"]["fresh"]
+    assert channels["1"]["temperature"] == 25
+
+
+def test_legacy_driver_epoch_fallback_does_not_change_saved_targets():
+    descriptor = device("handheld")
+    descriptor["epochs"] = ["sensor.device_epoch"]
+    hass, ns = boundary({"sensor.device_epoch": ("1290", {}), "sensor.test_handheld_1": ("25", {})})
+    manager = ns["Manager"](hass)
+    manager.engine.discover([descriptor])
+    manager.engine.configure("handheld", "1", {"target": 75, "name": "Dinner"}, 1000)
+    before = deepcopy(manager.engine.data)
+    manager.read()
+    assert manager.readings["handheld"]["1"]["epoch"] == 1290
+    assert manager.engine.data == before
+
+
 def test_manager_migration_is_once_only_and_keeps_current_values():
     MemoryStore.files = {}
     hass, ns = boundary(
@@ -162,3 +196,75 @@ def test_websocket_auth_and_archive_path_guards():
         with pytest.raises(ValueError):
             manager.archive_store(invalid)
     assert 'async_call("inkbird' not in source
+
+
+@pytest.mark.parametrize(
+    ("cook", "phase", "subject"),
+    [
+        ("Costine", "Probe 1", "Costine"),
+        ("Costine", "Affumicatura", "Costine: Affumicatura"),
+        ("Costine", "costine", "costine"),
+        ("", "Picanha", "Picanha"),
+        ("", "Sonda 1", "Sonda 1, Station BBQ"),
+    ],
+)
+def test_g5_and_alexa_receive_the_same_cook_subject(cook, phase, subject):
+    from test_cook_sessions import readings
+
+    states = {
+        "input_select.bbq_language": ("Italiano", {}),
+        "input_boolean.bbq_tts_alerts": ("on", {}),
+        "input_boolean.bbq_tv_alerts": ("on", {}),
+        "input_select.bbq_tts_engine": ("Alexa (native)", {}),
+        "input_select.bbq_tts_speaker": ("media_player.echo", {}),
+        "input_text.bbq_tv_notify_service": ("g5_test", {}),
+        "input_text.bbq_tv_entity": ("media_player.g5", {}),
+    }
+    echo = SimpleNamespace(entity_id="media_player.echo", platform="alexa_media")
+    hass, ns = boundary(states, {"echo": echo})
+    manager = ns["Manager"](hass)
+    manager.engine.discover([device("station", "int14_bw")])
+    manager.ready = True
+    manager.pump = lambda: None
+    asyncio.run(
+        manager.command(
+            "configure",
+            {"device_id": "station", "channel": "1", "cook_name": cook, "settings": {"name": phase, "target": 85, "armed": True}},
+        )
+    )
+    manager.engine.tick(readings(1000), 1000)
+    (notice,) = manager.engine.tick(readings(1030), 1030)[0]
+    saved = manager.engine.data["outbox"][manager.enqueue(notice)]
+    expected = f"{subject} ha raggiunto 85 gradi."
+    for key in ("tv", "echo:media_player.echo"):
+        assert saved["outputs"][key]["data"]["message"] == expected
+    # A retry formats the original event, not the current phase of the cook.
+    manager.engine.data["devices"]["station"]["channels"]["1"]["name"] = "Altra fase"
+    saved["outputs"]["tv"]["state"] = "error"
+    asyncio.run(manager.command("retry", {"notice_id": saved["id"], "output_id": "tv"}))
+    assert saved["outputs"]["tv"]["data"]["message"] == expected
+    hass.services.async_call.assert_not_called()
+
+
+def test_named_cook_with_two_generic_probes_is_disambiguated():
+    hass, ns = boundary({"input_select.bbq_language": ("Italiano", {})})
+    manager = ns["Manager"](hass)
+    engine = manager.engine
+    engine.discover([device("station", "int14_bw")])
+    sid = engine.start("station", 1000, "Costine")
+    for channel in ("1", "2"):
+        engine.configure("station", channel, {"target": 80, "armed": True}, 1000)
+    for channel in ("1", "2"):
+        config = engine.data["devices"]["station"]["channels"][channel]
+        notice = {
+            "device_id": "station",
+            "channel": channel,
+            "name": config["name"],
+            "session": sid,
+            "generation": config["generation"],
+            "kind": "rest",
+            "temperature": None,
+        }
+        event = engine.data["outbox"][manager.enqueue(notice)]
+        assert event["subject"] == "Costine" and event["disambiguate"]
+        assert f"Costine, Station BBQ, sonda {channel}" in event["outputs"]["ha"]["data"]["message"]

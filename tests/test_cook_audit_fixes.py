@@ -52,6 +52,26 @@ def test_failed_output_is_visible_and_retries_but_snapshot_is_not_locked():
     asyncio.run(scenario())
 
 
+def test_inflight_delivery_does_not_log_into_the_next_cook():
+    async def scenario():
+        _, ns, manager, identifier = manager_fixture()
+        event = manager.engine.data["outbox"][identifier]
+        key = event["device_id"]
+
+        async def late_delivery(*_args):
+            manager.engine.finish(key, 1040)
+            manager.engine.start(key, 1050, "Next cook")
+            return "accepted"
+
+        ns["send"] = late_delivery
+        await manager.deliver("persistent_notification.create")
+        current = manager.engine.data["devices"][key]["session"]
+        assert current != event["session"] and event["outputs"]["ha"]["state"] == "accepted"
+        assert not any(e["kind"] == "notification_result" for e in manager.engine.histories[current]["events"])
+
+    asyncio.run(scenario())
+
+
 def test_interrupted_send_is_unknown_not_automatically_replayed():
     _, _, manager, identifier = manager_fixture()
     manager.engine.data["outbox"][identifier]["outputs"]["ha"]["state"] = "sending"
@@ -145,6 +165,7 @@ def test_rest_auto_is_local_survives_missing_probe_and_zero_disables():
     engine.discover([device("station", "int14_bw"), device("handheld_a")])
     arm(engine)
     arm(engine, "handheld_a")
+    engine.configure("station", "1", {"rest_auto": True}, 1000)
     engine.configure("handheld_a", "1", {"rest_minutes": 0}, 1000)
     engine.tick(readings(1000), 1000, {"rest_minutes": 5})
     engine.tick(readings(1030), 1030, {"rest_minutes": 5})

@@ -104,6 +104,22 @@ def test_ready_needs_30_continuous_fresh_seconds(engine):
     assert len(engine.tick(readings(1061), 1061)[0]) == 1
 
 
+def test_one_stale_iht_does_not_block_or_disarm_the_other_two_cooks(engine):
+    for key in engine.data["devices"]:
+        arm(engine, key)
+    data = readings(1000)
+    data["handheld_a"]["1"]["epoch"] = 800
+    assert not engine.tick(data, 1000)[0]
+    data = readings(1030)
+    data["handheld_a"]["1"]["epoch"] = 800
+    notices = engine.tick(data, 1030)[0]
+    assert {notice["device_id"] for notice in notices} == {"station", "handheld_b"}
+    assert all(d["channels"]["1"]["armed"] for d in engine.data["devices"].values())
+    assert not engine.tick(readings(1100), 1100)[0]
+    notices = engine.tick(readings(1130), 1130)[0]
+    assert len(notices) == 1 and notices[0]["device_id"] == "handheld_a"
+
+
 def test_persisted_latch_survives_restart_and_does_not_repeat(engine):
     arm(engine)
     engine.tick(readings(1000), 1000)
@@ -124,7 +140,7 @@ def test_pending_wait_is_not_restored_as_verified_time(engine):
     assert len(restored.tick(readings(1050), 1050)[0]) == 1
 
 
-def test_finish_archives_only_its_device_and_preserves_targets(engine):
+def test_finish_archives_target_but_resets_only_its_device(engine):
     arm(engine)
     arm(engine, "handheld_a")
     sid = engine.data["devices"]["station"]["session"]
@@ -133,7 +149,8 @@ def test_finish_archives_only_its_device_and_preserves_targets(engine):
     engine.finish("station", 1040)
     assert engine.data["index"][sid]["ended"] == 1040
     assert engine.histories[sid]["summary"]["ended"] == 1040
-    assert engine.data["devices"]["station"]["channels"]["1"]["target"] == 80
+    assert engine.data["devices"]["station"]["channels"]["1"]["target"] == 0
+    assert engine.data["index"][sid]["dishes"][0]["target"] == 80
     assert not engine.data["devices"]["station"]["channels"]["1"]["armed"]
     assert engine.data["devices"]["handheld_a"]["channels"]["1"]["armed"]
 
@@ -150,7 +167,7 @@ def test_history_records_real_gaps_not_zeroes_and_retains_all_channels(engine):
         assert history["samples"][1]["channels"]["1"]["temperature"] is None
 
 
-def test_snooze_survives_restart_and_edit_cancels_only_local_reminder(engine):
+def test_snooze_survives_restart_and_label_edit(engine):
     for key in ("station", "handheld_a"):
         arm(engine, key)
     engine.tick(readings(1000), 1000)
@@ -161,7 +178,8 @@ def test_snooze_survives_restart_and_edit_cancels_only_local_reminder(engine):
     restored.histories = deepcopy(engine.histories)
     restored.configure("handheld_a", "1", {"name": "Different food"}, 1040)
     notices = restored.tick(readings(1091), 1091)[0]
-    assert len(notices) == 1 and notices[0]["device_id"] == "station" and notices[0]["kind"] == "snooze"
+    assert {(n["device_id"], n["kind"]) for n in notices} == {("station", "snooze"), ("handheld_a", "snooze")}
+    assert next(n["name"] for n in notices if n["device_id"] == "handheld_a") == "Different food"
 
 
 @pytest.mark.parametrize(
@@ -192,6 +210,16 @@ def test_speech_uses_food_name_not_model_code(engine):
     spoken = MODULE.announcement(notice, engine.data["devices"]["station"], True)
     assert spoken == "Musetto ha raggiunto 85 gradi."
     assert not any(code in spoken for code in ("int14", "INT-14", "PROBE", "sensor."))
+
+
+@pytest.mark.parametrize("kind", ["target", "stall", "snooze"])
+def test_fahrenheit_speech_converts_only_the_message(engine, kind):
+    descriptor = engine.data["devices"]["station"]
+    notice = {"name": "Musetto", "channel": "1", "kind": kind, "temperature": 85}
+    original = dict(notice)
+    assert "185 gradi Fahrenheit" in MODULE.announcement(notice, descriptor, True, "F")
+    assert "185 degrees Fahrenheit" in MODULE.announcement(notice, descriptor, False, "F")
+    assert notice == original
 
 
 def test_generic_probe_speech_includes_friendly_device_name(engine):

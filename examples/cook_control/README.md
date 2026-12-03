@@ -1,183 +1,100 @@
-# Inkbird Cook Control
+# Inkbird Cook Control 1.3.0
 
-One station, two handhelds, three different cooks. Each keeps its own targets and
-alerts. Switching thermometer only changes what you see.
+[Guida in italiano](README.it.md). This is the optional Cook Control release,
+not the version of the INT thermometer driver. The [validation log](VALIDATION.md)
+includes results from older releases; those are not physical tests of 1.3.0.
 
-**[Download Cook Control 1.2.1](https://github.com/zampix1/ha-inkbird-int14/releases/download/v0.2.12-rc.1/inkbird-cook-control-1.2.1.zip)**.
-This is a preview, attached to v0.2.12-rc.1. You can keep stable integration
-v0.2.10 or v0.2.11 and install just this ZIP. The 1.2.0 bundle has been withdrawn.
-[Guida in italiano](README.it.md).
+## Where to go
 
-## What Changed In 1.2.1
+The [standalone ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.3.0/inkbird-cook-control-1.3.0.zip) includes the Italian food preset labels as well as the original English names. Changing language only changes built-in labels, never your saved recipes.
 
-This replaces the first multi-cook bundle. Automated three-device checks and
-installation checks pass. A fresh reading crossing the target on all three
-physical thermometers, with Echo/TV confirmation, is still pending.
+| Destination | What belongs here |
+| --- | --- |
+| **Cooks (HA)** | All active dishes. Start with **New cook**, choose the probe, review targets, alerts and deadline, then confirm. Leaving a draft does not arm a probe. Finish a dish separately from ending the whole cook. |
+| **Physical thermometers** (second tab) | Select or rename a thermometer. Read temperatures, batteries and the physical limit; use the controls actually exposed by the driver. Connection diagnostics and advanced hardware controls expand on demand. Probe numbers and the IHT built-in/external labels do not change with the dish. |
+| **Presets** | Select or maintain named recipes. Saving a recipe does not change a cook; using it prepares a draft for review. |
+| **History** | Find finished sessions by date, dish or thermometer. Open a session for its readings, events and export; reusing one does not alter the archive. |
+| **Settings** (gear) | Choose alert destinations and defaults. **Thermometers** links back to physical controls. **Preferences** holds language, unit and display options. **Advanced settings** holds manual service/entity values. |
 
-**HA alarm** arms only this probe, not the device buzzer or physical target.
-Target reached, queued, error and service acceptance are distinct states.
-Acceptance does not prove that someone heard or saw the message. Explicit errors
-have at most three attempts. Timeouts and interrupted sends need a delivery check
-and manual retry. Slow outputs do not block cooking controls. Volume, TV power
-and input remain untouched.
+HA alerts and physical alarm settings are separate. Changing an HA target does
+not program the thermometer or its buzzer. A deliberate calibration or connection
+change on the device page can affect the readings available to HA. INT-14-BW
+has four food probes with ambient readings. IHT-2PB has a built-in tip and two
+external channels, not a fourth or ambient probe.
 
-Each probe has **Stall and rest** settings: enable/inherit, duration, maximum
-change rate and minimum temperature. Duration includes observation, without the
-old additional warm-up. Missing data and excessive variation reset observation.
-Automatic rest is restored, with a per-probe choice. Blank duration inherits the
-global default; zero disables it. Started rest timers work without the probe.
+## Notifications and access
 
-**Probes and device** restores connection/base-battery details and controls
-actually exposed by the driver. Display C/F, accent, style and graph scale are
-available again, without changing device units. Custom preset save is atomic.
-Legacy shared-helper scripts fail before writing while the backend is active.
-Automations can use `inkbird_cook_control.configure` with explicit `device_id`,
-`channel` and `settings`, or the start/finish/reminder actions.
+Home Assistant always receives a persistent notification. In **Settings > Alerts**
+select an additional notification destination, an announcement speaker/group
+or a TV for silent on-screen text. For multiple Echos, name the announcement
+group, select its speakers and save them; select that group as the voice output.
+Native Alexa uses Alexa Media Player, not OpenAI. If the inventory is incomplete,
+refresh the speaker list or edit the existing helper values under Advanced settings.
+An explicit notification service takes precedence over the fallback. No automatic
+volume, TV power or input changes. Opening a page does not send a test.
 
-Per-device TEST buttons do not arm, rename, start or modify cooks. Active history
-follows new samples and exports use a consistent snapshot. Older archives remain
-readable; new samples use segments. Back up the whole private `.storage` directory.
+Announcements use the dish name ("Brisket has reached 85 degrees") rather than
+an entity ID. Without a dish name, speech uses the physical channel and friendly
+thermometer name. Fahrenheit speech identifies the unit. C/F in Preferences
+changes presentation, not stored thresholds; CSV temperature columns use Celsius.
+IHT per-probe freshness requires a driver exposing `temperature_update_epoch`;
+older drivers fall back to the device timestamp. Installing this bundle does not
+replace either driver or extend the 120-second freshness window.
 
-## Install
+**Notification tests** sends a real test only when the corresponding thermometer
+button is pressed. The latest result summarizes accepted, pending and failed
+outputs; expand it for individual destinations and errors. Previous tests stay
+collapsed. Service acceptance is not evidence that someone heard an Echo or saw
+a TV popup. A test does not arm a probe or start a cook.
 
-First install Inkbird INT for an INT-14-BW, or the separate
-[IHT-2PB integration](https://github.com/zampix1/ha-inkbird-iht2pb-local).
-Their temperature entities must already exist. You can use multiple IHT devices.
-Cook Control reads those entities; it does not connect to the thermometers itself.
+**Privileges are unchanged.** An HA administrator is required for the Cook
+Control dashboard subscription and commands (including archives and tests).
+Dashboard visibility is not authorization. There is no separate non-admin
+operator role: do not grant administrator rights or remove backend checks simply
+to expose the dashboard. Existing HA service/helper permissions still apply.
 
-On HA 2026.11 or newer, HACS lives under **Settings > Marketplace**. It is already
-built in; do not reinstall the old HACS custom integration. This does not change
-the separate Cook Control bundle installation below.
+## Build and install in isolation
 
-1. Back up Home Assistant. Finish active cooks before upgrading from 1.1.0.
-2. Copy these folders from the matching bundle into the HA configuration folder:
-   `custom_components`, `packages`, and `www`. Merge folders; do not replace your
-   entire existing `custom_components` directory. There must be only one BBQ package.
-3. If packages are not enabled, add this under your existing `homeassistant:` key:
+1. From this source directory, run `python build_bundle.py` (Python 3.10+ and
+   Node.js 22+ on PATH; no npm install). The default output is
+   `inkbird-cook-control-1.3.0.zip`; `--output PATH` selects another location.
+   The bundle contains the optional backend, one YAML package, frontend modules
+   and documentation, not the INT/IHT integrations or any household data.
+2. Stage the ZIP in an empty scratch configuration directory. For an HA trial,
+   use an isolated test instance with dummy entities and no real device, voice,
+   TV or phone credentials. Never connect a restored test clone to household
+   hardware or notification providers. Do not copy test fixtures into production.
+3. Before any separately approved production upgrade, finish cooks or plan for
+   interruption. Make a restorable HA backup including private `.storage` (all
+   segments), the Cook Control backend, package, frontend, dashboard YAML and
+   exact old Lovelace resource URL. Do not publish the backup or raw archives.
+4. Merge only `custom_components/inkbird_cook_control/`,
+   `packages/inkbird_bbq.yaml` and `www/inkbird-int/` from the same ZIP into
+   the HA configuration directory. Preserve unrelated files, driver entries,
+   pairing and helpers. Enable `packages: !include_dir_named packages` under
+   the existing `homeassistant:` key if needed. Load exactly one BBQ package;
+   do not re-enable the legacy shared alert automations.
+5. Check the HA configuration, then restart the test instance. Replace the
+   existing Cook Control **JavaScript module** resource (do not add a duplicate):
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.3.0-it.1`.
+   Use [dashboard.yaml](dashboard.yaml) as the dashboard's raw configuration,
+   with strategy `custom:inkbird-cook-control`. Reload the browser/Companion app.
+6. As an administrator, verify both first-page titles, the second physical tab,
+   Presets, History and the settings gear. Check independent dishes, old archives,
+   units and delivery preferences before using the package with real outputs.
+   Static bundle extraction and browser fixtures are not a real HA restart or a
+   physical threshold/delivery test.
 
-   ```yaml
-   homeassistant:
-     packages: !include_dir_named packages
-   ```
+## Rollback
 
-4. Check the HA configuration and restart. The package loads the small optional
-   `inkbird_cook_control` backend. INT and IHT driver folders are unchanged.
-5. Update the existing JavaScript module resource to
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.2.1` and reload the browser.
-6. In your existing dashboard's raw configuration, use [dashboard.yaml](dashboard.yaml):
+Keep the pre-upgrade backup untouched. Export any new sessions worth retaining
+before reverting: an older backend may not understand new state. Restore the
+matching **backend, package, frontend, dashboard and exact old resource URL**
+together with compatible pre-upgrade storage. Restore a complete HA backup if
+necessary, considering changes made elsewhere since that backup. Do not remove
+the backend package entry when returning to a version that uses it. Do not
+delete archives, reset helpers, re-pair devices or install a second resource
+to work around a stale tab. Check configuration, restart, reload the browser and
+verify the old version, history, targets and output settings before resuming.
 
-   ```yaml
-   strategy:
-     type: custom:inkbird-cook-control
-   views: []
-   ```
-
-   Set its display name to **Cook Control**. The new strategy name prevents a
-   cached single-cook strategy from showing the former reset-on-switch dialog.
-   Completely reload the browser or reopen the Companion app after upgrading.
-
-The new cards do not need button-card, card-mod or mini-graph-card. Those can stay
-installed for other dashboards. The old presentation files remain in the bundle
-for compatibility and attribution, but are not loaded by the new strategy.
-
-The backend currently requires an **administrator HA account** for its controls
-and archives. No extra account, cloud service or database is required.
-
-### Still Seeing "Switch Thermometer?"
-
-That reset warning belongs to 1.1.0, not this version. Check that there is only
-one Cook Control module resource, its URL ends in `?v=1.2.1`, and the dashboard
-strategy is `custom:inkbird-cook-control`. Close old HA tabs and reload the app.
-Do not reinstall or pair the thermometer, and do not reset your cook to fix a
-cached frontend. Changing view in 1.2.1 never clears targets or disarms alerts.
-
-## Cooks And Names
-
-Choose a thermometer at the top. Use the pencil to call it something useful,
-such as "Smoker" or "Kitchen thermometer". Each channel also has a food/probe name:
-"Brisket", "Chicken", or whatever is on that probe.
-
-Those are the names used in announcements. Alexa says "Brisket has reached
-85 degrees", not a device code or an entity ID. A channel without a food name
-uses its physical probe label and the thermometer's friendly name.
-
-The probe cards keep their illustrated probe, circular temperature gauge and
-mini-graph. **Name and presets** opens the controls below each card. Choose
-**My preset** to edit its name and temperature. **Save** stores that preset
-without changing the cook; **Use on this probe** applies it only to that channel.
-Closing the editor does neither. The live mini-graphs show up to an hour of
-recent readings; the session archive keeps the whole recorded cook.
-
-Set the HA target, then enable its alert. This also starts recording if that
-thermometer has no active cook. You can instead name a cook and start recording
-before enabling any alert. Targets are in Celsius, including when HA displays
-the source sensor in Fahrenheit.
-
-INT-14-BW has four food channels plus their ambient readings. IHT-2PB has its
-built-in tip and two external channels, not an invented ambient sensor.
-An unplugged probe remains without a reading. Changing view never changes
-another cook, including from a second browser.
-
-The target must be reached for 30 continuous seconds with recent local readings.
-Each channel announces once per target/name/arming generation. Editing one
-channel cancels only its own pending reminders and allows a new target alert.
-Snooze and rest reminders belong to that cook and channel, not the visible card.
-
-**Finish cook** archives that thermometer's session and disarms only its alerts.
-Targets and names remain available for next time. Nothing writes settings to the
-physical thermometer.
-
-## Echo, TV And Phones
-
-Open Settings. Echo speech uses **Alexa (native)** and your existing Alexa Media
-Player integration. OpenAI is not involved. A single Echo can be selected directly.
-For several Echos, fill in an announcement group name and a comma-separated list
-of their media-player entities, refresh the page/device list, and select that group.
-This is an announcement destination list, not an Amazon multi-room music group.
-
-TV alerts are separate, **silent on-screen text**. Configure the TV media-player
-entity and its notify service name without `notify.`. The TV is not an Alexa
-speaker. Cook Control never turns it on, changes inputs or adjusts any volume.
-
-HA persistent notifications are created first. Optional phone, TV and speech
-outputs follow. Test the outputs in Settings: an accepted HA call alone does not
-prove that someone heard the Echo or saw the TV popup.
-
-## History
-
-The History tab shows active and finished cooks, their temperature graph, target
-changes and notification results. Download CSV for readings or JSON for the full
-session. Samples are recorded every 30 seconds while a cook is active; missing
-or stale readings produce gaps, not zero-degree samples.
-
-Archives live privately in HA `.storage`, independently of Recorder retention.
-Include them in HA backups. They contain names, times, internal device references
-and readings; review exports before sharing them. Old cooks cannot be reconstructed
-from the former shared helpers, so this archive starts with the upgrade.
-
-On the first start, only the formerly selected thermometer's settings are migrated.
-Other thermometers start with zero targets and alerts off. Existing Echo/TV
-preferences and legacy helper values are retained. The old shared alarm automations
-are disabled; do not re-enable them alongside the backend.
-
-Targets, completed-alert latches and reminder deadlines survive a restart. A
-partly completed 30-second wait starts again. HA cannot send alerts while it is
-down, and it does not replay completed target alerts after reconnecting.
-
-Local packets older than 120 seconds do not qualify for alarms. Unknown values
-and cloud history are not live cooking data. Optional battery warnings respect
-suspect-report flags; IHT raw battery levels are never treated as percentages.
-Optional stall warnings use a 12-minute trend and a further 45-minute stable period.
-
-## Sources And Rollback
-
-The INT and IHT integrations provide all thermometer communication. Cook Control
-adds the dashboard, independent cooks, archive and notification routing.
-The earlier presentation builds on Remco's MIT-licensed dashboard v1.4.3;
-see [third-party notices](THIRD_PARTY_NOTICES.md). Design credits do not imply
-that another project supplied this integration's device protocol.
-
-To roll back, restore the previous package, resource URL and frontend files, remove
-the `inkbird_cook_control:` package entry, then check configuration and restart.
-Keep the archives and backend storage in your backup. Settings changed in 1.2.0
-are not automatically copied back into the old single-cook helpers.
+See the [third-party notices](THIRD_PARTY_NOTICES.md) for dashboard attribution.
