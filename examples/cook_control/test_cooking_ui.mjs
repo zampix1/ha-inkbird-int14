@@ -1446,7 +1446,7 @@ async function ovenSafetyTests(page,{reset,start,edit,action,fld,row,requests,la
     await fld('low').fill(String(extMin-0.1));await fld('high').fill(String(headMax));await next();assert.match(await page.getByRole('alert').innerText(),/Sonda esterna/);
     await fld('low').fill(String(extMin));await next();await submit();assert.deepEqual((await latest()).payload.settings.band,{source:'temperature',low:-50,high:300,delay:2,margin:1});
   }
-  for(const model of ['int14s_bw','int12e_bw']){
+  for(const model of ['int14s_bw','int12e_bw','int11s_b']){
     await reset();await page.evaluate(model=>{window.panel.data.devices[2].model=model;window.panel.render(true);},model);
     await start('multi','3','120');await next();assert.match(await page.getByRole('alert').innerText(),/100.0°C/);
     await mode.selectOption('band');await fld('high').fill('320');await next();assert.match(await page.getByRole('alert').innerText(),/300.0°C/);

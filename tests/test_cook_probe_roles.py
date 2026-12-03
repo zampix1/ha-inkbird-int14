@@ -10,7 +10,9 @@ from test_cook_sessions import Engine, device
 
 def probes(model, channel="1", *, head=False):
     desc = device("therm", model)
-    if model in {"int14s_bw", "int12e_bw"}:
+    if model == "int11s_b":
+        desc["layout"] = desc["layout"][:1]
+    if model in {"int14s_bw", "int12e_bw", "int11s_b"}:
         keys = [f"food_{i}" for i in range(1, 5)]
     else:
         keys = ["temperature"]
@@ -66,6 +68,7 @@ def test_standalone_roles_enforced_even_with_fresh_food(model, channel, head, so
         ("int14_bw", "1", (-10, 100), (0, 300)),
         ("int14s_bw", "1", (-10, 100), (0, 300)),
         ("int12e_bw", "1", (-10, 100), (0, 300)),
+        ("int11s_b", "1", (-10, 100), (0, 300)),
         ("int11i_b", "1", (-10, 100), None),
         ("int12_bw", "1", (-10, 100), (0, 300)),
         ("int12_bw", "2", (-10, 100), None),

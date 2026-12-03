@@ -132,8 +132,10 @@ def chamber_source(device, channel):
 
 def sensor_limits(device, channel, point):
     model = device["model"]
-    if point == "ambient" and (model in {"int14_bw", "int14s_bw", "int12e_bw"} or (model == "int12_bw" and channel == "1")):
+    if point == "ambient" and (model in {"int14_bw", "int14s_bw", "int12e_bw", "int11s_b"} or (model == "int12_bw" and channel == "1")):
         return (0, 300)
+    if model == "int11s_b" and point in NUMBERED_FOOD:
+        return (-10, 100)
     if (model in {"int14_bw", "int11i_b", "int12_bw"} and point == "temperature") or (
         model in MULTI_MODELS and (point in NUMBERED_FOOD or point in FOOD_POLICIES)
     ):
