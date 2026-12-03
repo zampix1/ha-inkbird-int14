@@ -25,14 +25,16 @@ export function prealarmChoices(t,unit){
 }
 export function prealarmControl(hass,device,layout){
   if(device?.model!=='int14_bw'||!layout)return null;
-  const ids=(layout.control_entities||[]).filter(id=>id.startsWith('number.') && id.endsWith('_probe_'+layout.id+'_advance_command'));
+  const ids=(layout.control_entities||[]).filter(id=>id.startsWith('number.') &&
+    (Object.hasOwn(layout,'prealarm_entity')?id===layout.prealarm_entity:id.endsWith('_probe_'+layout.id+'_advance_command')));
   if(ids.length!==1 || !hass?.states?.[ids[0]])return null;
   const value=hass.states[ids[0]].state;
   const raw=Number(value);
   return {entity:ids[0],raw:value!=null && String(value).trim()!=='' && Number.isInteger(raw) && raw>=0 && raw<=255?raw:null};
 }
 export function prealarmReady(hass,device){
-  return device?.model==='int14_bw' && !!device.layout?.length && device.layout.every(l=>prealarmControl(hass,device,l)?.raw!=null);
+  return device?.model==='int14_bw' && device.layout?.length===4 &&
+    ['1','2','3','4'].every(id=>prealarmControl(hass,device,device.layout.find(l=>String(l.id)===id))?.raw!=null);
 }
 export async function writePrealarm(hass,device,layout,raw){
   const it=hass?.states?.['input_select.bbq_language']?.state==='Italiano';
@@ -63,8 +65,16 @@ export function physicalRows(hass,device,t){
   for(const id of device.inspection||[])tagged(deviceRows,id);
   for(const row of device.layout){
     const groups=[];probes[row.id]=groups;
-    add(groups,row.entity,device.model==='int14_bw'?'Food temperature':'Temperature',device.model==='int14_bw'?'Temperatura al cuore':'Temperatura');
-    add(groups,row.ambient_entity,'Ambient temperature','Temperatura ambiente');
+    const points=row.temperature_sensors ?? [
+      {id:'temperature',group:'food',entity:row.entity},{id:'ambient',group:'ambient',entity:row.ambient_entity},
+    ];
+    for(const point of points.filter(s=>s.group==='food')){
+      const index=/^food_([1-9]\d*)$/.exec(point.id)?.[1];
+      add(groups,point.entity,index?'Food core '+index:'Food temperature',index?'Cuore '+index:'Temperatura al cuore');
+    }
+    for(const point of points.filter(s=>s.group==='ambient')){
+      add(groups,point.entity,'Chamber (probe head)','Camera (testa della sonda)');
+    }
     add(groups,row.target_entity,'Reported physical upper limit','Limite superiore letto dal termometro');
     add(groups,row.battery_entity,'Probe battery','Batteria sonda');
     const lead=prealarmControl(hass,device,row);

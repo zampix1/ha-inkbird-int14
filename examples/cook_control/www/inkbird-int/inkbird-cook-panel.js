@@ -1,4 +1,4 @@
-import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,series,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.0';
+import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,historyTracks,pointLabel,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.0';
 import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.0';
 import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.0';
 import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.0';
@@ -76,7 +76,7 @@ class CookPanel extends HTMLElement {
   select(id){this.view=id;try{localStorage.setItem(`inkbird-cook-view:${this._hass?.user?.id||'local'}`,id);}catch{}this.render(true);}
   channelName(device,layout,config){
     if(config.name!==layout.name)return config.name;
-    return device.model==='int14_bw'?`${this.t('Probe','Sonda')} ${layout.id}`:[this.t('Built-in tip','Punta integrata'),this.t('External 1','Esterna 1'),this.t('External 2','Esterna 2')][Number(layout.id)-1];
+    return device.model!=='iht2pb'?`${this.t('Probe','Sonda')} ${layout.id}`:[this.t('Built-in tip','Punta integrata'),this.t('External 1','Esterna 1'),this.t('External 2','Esterna 2')][Number(layout.id)-1];
   }
   render(force=false){
     if(!this.config)return;
@@ -174,6 +174,17 @@ class CookPanel extends HTMLElement {
       return `${Math.floor(mins/60)} h ${mins%60} min`;
     };
     const outcome=value=>value==='expired'?t('Expired','Scaduta'):value==='finished'?t('Finished','Terminata'):t('Outcome not recorded','Esito non registrato');
+    const bandText=b=>b?.mode==='target'&&Number.isFinite(b.target)?this.temp(b.target)+(Number.isFinite(b.tolerance)?
+      ' &plusmn; '+displayTemperatureDelta(b.tolerance,this.unit).toFixed(1)+' &deg;'+this.unit:''):
+      !Number.isFinite(b?.high)?'':b.low==null?'&le; '+this.temp(b.high):this.temp(b.low)+' &ndash; '+this.temp(b.high);
+    const dishLimits=d=>{
+      const food=pointLabel(d.food_sensor,t)||pointLabel('temperature',t);
+      const bandLabel=d.band?.source==='ambient'?pointLabel('ambient',t):t('Chamber (dedicated probe)','Camera (sonda dedicata)');
+      const limits=d.band?[bandLabel+': '+bandText(d.band)]:
+        d.target>0?[food+': '+this.temp(d.target)]:[];
+      if(d.chamber_band)limits.push(pointLabel('ambient',t)+': '+bandText(d.chamber_band));
+      return limits.length?' &middot; '+limits.join(' &middot; '):'';
+    };
     const list=`<h2>${t('Cooking archive','Archivio cotture')}</h2>
       <form data-history-filters class="archive-filters">
       <label class="field">${t('Food or title','Pietanza o titolo')}<input type="search" name="food" value="${e(inputs.food)}"></label>
@@ -183,11 +194,9 @@ class CookPanel extends HTMLElement {
       <div class="row"><button type="submit"><ha-icon icon="mdi:filter-outline"></ha-icon> ${t('Filter','Filtra')}</button><button type="reset" title="${t('Clear filters','Azzera filtri')}" aria-label="${t('Clear filters','Azzera filtri')}"><ha-icon icon="mdi:filter-remove-outline"></ha-icon></button></div></form>
       <p role="status">${t('Results','Risultati')}: ${rows.length+dishes.length}</p>
       ${dishes.length?`<h3>${t('Finished dishes in open cooks','Pietanze gi\u00e0 concluse in eventi ancora aperti')}</h3>${dishes.map(({r,d,i})=>{
-        const target=d.band?(d.band.low==null?'&le; '+this.temp(d.band.high):this.temp(d.band.low)+' &ndash; '+this.temp(d.band.high)):
-          d.target>0?this.temp(d.target):'';
         return `<div class="archive-result"><div><strong>${e(d.name)}</strong><small>${e(d.cook_name||r.name)} &middot; ${e(r.device_name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)}</small></div>
           <div><time datetime="${new Date(d.started*1000).toISOString()}">${e(date(d.started))}</time> &ndash; <time datetime="${new Date(d.ended*1000).toISOString()}">${e(date(d.ended))}</time>
-          <small>${duration(d)} &middot; ${outcome(d.outcome)}${target?' &middot; '+target:''}</small></div>
+          <small>${duration(d)} &middot; ${outcome(d.outcome)}${dishLimits(d)}</small></div>
           <button data-history-finished="${e(r.id)}" data-index="${i}"><ha-icon icon="mdi:content-copy"></ha-icon> ${t('Reuse dish','Riutilizza pietanza')}</button></div>`;
       }).join('')}` : ''}
       <h3>${t('Archived cooks','Eventi archiviati')}</h3>${rows.map(r=>{
@@ -199,9 +208,19 @@ class CookPanel extends HTMLElement {
     if(!h)return style+list+(this.historyLoading?`<p role="status">${t('Loading archive&hellip;','Caricamento archivio&hellip;')}</p>`:'');
     const s=archive.find(r=>r.id===h.summary.id)||h.summary;
     const drafts=historyDrafts(s,h.reuseSamples||h.samples), pages=Math.ceil(h.total_samples/1000);
+    const tracks=historyTracks(h);
+    const legend=['food','chamber'].map(group=>{
+      const members=tracks.filter(track=>track.group===group);
+      if(!members.length)return '';
+      return `<div data-history-group="${group}"><strong>${group==='food'?t('Food','Pietanza'):t('Chamber','Camera')}</strong><div class="legend">${members.map(track=>{
+        const probe=(s.layout||[]).find(l=>String(l.id)===track.channel);
+        const name=probe?.name&&probe.name!==`Probe ${track.channel}`?' ('+e(probe.name)+')':'';
+        return `<span style="--line:${track.color};border-bottom-style:${group==='chamber'?'dashed':'solid'}">${t('Probe','Sonda')} ${e(track.channel)}${name} &middot; ${pointLabel(track.id,t)}: ${this.temp(track.points.at(-1)?.y)}</span>`;
+      }).join('')}</div></div>`;
+    }).join('');
     const p=h.pageIndex;
     return style+list+`<section class="archive-detail"><h2>${e(s.name)}</h2><p>${e(date(s.started))} &middot; ${duration(s)} &middot; ${outcome(s.outcome)}</p>
-      ${(s.dishes||[]).map(d=>`<div>${e(d.name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)} &middot; ${duration(d)} &middot; ${outcome(d.outcome)}</div>`).join('')}
+      ${(s.dishes||[]).map(d=>`<div>${e(d.name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)} &middot; ${duration(d)} &middot; ${outcome(d.outcome)}${dishLimits(d)}</div>`).join('')}
       <div class="row"><button data-history-rename><ha-icon icon="mdi:pencil-outline"></ha-icon> ${t('Edit title','Modifica titolo')}</button>
       ${['csv','json'].map(f=>`<button data-export="${f}" ${this.historyExporting?'disabled':''}><ha-icon icon="mdi:download"></ha-icon> ${f.toUpperCase()}</button>`).join('')}</div>
       <div class="row">${drafts.length>1?`<label>${t('Dish','Pietanza')} <select data-history-dish>${drafts.map((d,i)=>`<option value="${i}" ${i===this.historyDish?'selected':''}>${e(d.name)} (${t('probe','sonda')} ${e(d.channel)})</option>`).join('')}</select></label>`:''}<button data-history-reuse><ha-icon icon="mdi:content-copy"></ha-icon> ${t('Reuse as a new cook','Riutilizza come nuova cottura')}</button></div>
@@ -209,13 +228,20 @@ class CookPanel extends HTMLElement {
       <div class="row"><button data-history-page="" ${p==null?'disabled':''}>${t('Overview','Panoramica')}</button>
       ${pages?`<form data-history-jump class="row"><label>${t('Sample page','Pagina campioni')} <input name="page" type="number" min="1" max="${pages}" required value="${(p??0)+1}"> / ${pages}</label><button>${t('Open','Apri')}</button></form>`:''}</div>
       <small>${p==null&&h.total_samples>h.samples.length?t('Sampled overview','Panoramica campionata')+': ':''}${h.samples.length} / ${h.total_samples} ${t('samples','campioni')}</small>
-      <div class="legend">${(s.layout||[]).map((c,i)=>`<span style="--line:${['#168b89','#e38b19','#ca4a72','#6476d2'][i]}">${e(c.name)}</span>`).join('')}</div>
-      <canvas aria-label="${t('Recorded temperatures','Temperature registrate')}" role="img"></canvas><small>${t('Solid: food. Dotted: ambient.','Linea continua: cuore. Tratteggio: ambiente.')}</small>
+      ${legend?`<h4>${t('Last sample shown','Ultimo campione visualizzato')}</h4>${legend}`:''}
+      <canvas aria-label="${t('Recorded temperatures','Temperature registrate')}" role="img"></canvas><small>${t('Solid: food. Dashed: chamber. Gaps: no fresh reading.','Linea continua: cuore. Tratteggio: camera. Vuoti: nessuna lettura recente.')}</small>
       <h3>${t('Latest events','Ultimi eventi')} (${h.events.length} / ${h.total_events})</h3>${[...h.events].reverse().map(v=>`<div class="event"><small>${e(date(v.at))}</small> &middot; ${this.eventText(v)}</div>`).join('')}</section>`;
   }
   eventText(event){
     const labels={settings:this.t('Probe settings saved','Impostazioni sonda salvate'),finished:this.t('Cook finished','Cottura terminata'),alert:this.t('Alarm generated','Allarme generato'),notification_result:this.t('Notification result','Esito avviso'),rest:this.t('Rest timer started','Timer riposo avviato'),snooze:this.t('Reminder postponed','Promemoria rinviato'),dismiss:this.t('Reminders cancelled','Promemoria annullati'),reminder_expired:this.t('Reminder expired','Promemoria scaduto')};
     const parts=[labels[event.kind]||event.kind];
+    if(event.kind==='alert'&&event.notice){
+      const n=event.notice,t=(en,it)=>this.t(en,it);
+      const kind={target:t('Food target reached','Obiettivo al cuore raggiunto'),early:t('Food early warning','Preavviso al cuore'),
+        chamber_high:t('Chamber above limit','Camera sopra limite'),chamber_low:t('Chamber below limit','Camera sotto limite'),
+        band_high:t('Above monitored range','Sopra intervallo monitorato'),band_low:t('Below monitored range','Sotto intervallo monitorato')}[n.kind];
+      if(kind){parts.push(kind);if(n.food_sensor)parts.push(pointLabel(n.food_sensor,t));if(Number.isFinite(n.temperature))parts.push(this.temp(n.temperature));}
+    }
     if(event.channel){const layout=this.history?.summary?.layout?.find(c=>c.id===event.channel);parts.push(layout?.name||this.t('Probe','Sonda')+' '+event.channel);}
     if(event.settings){const s=event.settings;if(s.name)parts.push(s.name);if(Number.isFinite(s.target))parts.push(this.t('HA target','Soglia HA')+': '+this.temp(s.target));if(typeof s.armed==='boolean')parts.push(s.armed?this.t('HA alarm on','Allarme HA attivo'):this.t('HA alarm off','Allarme HA spento'));}
     if(event.result)parts.push(event.result);
@@ -335,11 +361,12 @@ class CookPanel extends HTMLElement {
   }
   draw(history){
     this.resize?.disconnect();const canvas=this.shadowRoot.querySelector('canvas');if(!canvas)return;
+    const tracks=historyTracks(history);
     const paint=()=>{
       const ctx=canvas.getContext('2d'),width=canvas.clientWidth,height=260,ratio=devicePixelRatio||1;
       canvas.width=width*ratio;canvas.height=height*ratio;ctx.scale(ratio,ratio);ctx.clearRect(0,0,width,height);
       const samples=history.samples;if(!samples.length)return;
-      const values=samples.flatMap(s=>Object.values(s.channels).flatMap(c=>[c.temperature,c.ambient]).filter(Number.isFinite));
+      const values=tracks.flatMap(track=>track.points.map(p=>p.y).filter(Number.isFinite));
       if(!values.length){ctx.fillStyle=getComputedStyle(this).getPropertyValue('--secondary-text-color')||'#777';ctx.fillText(this.t('No recent readings recorded','Nessuna lettura recente registrata'),20,40);return;}
       const graphTop=Number(this._hass?.states['input_number.bbq_graph_max']?.state)||0;
       const min=Math.floor(values.reduce((a,b)=>Math.min(a,b),Infinity)/10)*10,max=Math.max(min+10,graphTop,Math.ceil(values.reduce((a,b)=>Math.max(a,b),-Infinity)/10)*10),left=42,right=12,top=16,bottom=30;
@@ -347,7 +374,17 @@ class CookPanel extends HTMLElement {
       ctx.font='11px system-ui';ctx.fillStyle=getComputedStyle(this).getPropertyValue('--secondary-text-color')||'#777';
       for(let i=0;i<=4;i++){const v=min+(max-min)*i/4;ctx.fillText(`${displayTemperature(v,this.unit).toFixed(0)} ${this.unit}`,1,y(v)+4);ctx.strokeStyle='#8884';ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(width-right,y(v));ctx.stroke();}
       ctx.fillText(new Date(first*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),left,height-6);ctx.fillText(new Date(last*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),Math.max(left,width-60),height-6);
-      history.summary.layout.forEach((channel,i)=>{for(const field of ['temperature','ambient']){ctx.strokeStyle=['#168b89','#e38b19','#ca4a72','#6476d2'][i];ctx.lineWidth=2;ctx.setLineDash(field==='ambient'?[4,4]:[]);ctx.beginPath();let previous=null;for(const p of series(history,channel.id,field)){if(p.y===null){previous=null;continue;}if(previous===null||p.x-previous>90)ctx.moveTo(x(p.x),y(p.y));else ctx.lineTo(x(p.x),y(p.y));previous=p.x;}ctx.stroke();}});
+      for(const track of tracks){
+        ctx.strokeStyle=track.color;ctx.lineWidth=2;ctx.setLineDash(track.group==='chamber'?[4,4]:[]);
+        ctx.beginPath();let previous=null;
+        for(const p of track.points){
+          if(p.y===null){previous=null;continue;}
+          if(previous===null||p.x-previous>90){ctx.moveTo(x(p.x),y(p.y));ctx.fillStyle=track.color;ctx.fillRect(x(p.x)-1,y(p.y)-1,2,2);}
+          else ctx.lineTo(x(p.x),y(p.y));
+          previous=p.x;
+        }
+        ctx.stroke();
+      }
     };this.resize=new ResizeObserver(paint);this.resize.observe(canvas);paint();
   }
 }

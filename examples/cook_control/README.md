@@ -2,8 +2,8 @@
 
 [Download the Cook Control 1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
 
-Cook Control is an optional Home Assistant dashboard and backend for an
-INT-14-BW station or an IHT-2PB handheld. Start with working thermometer
+Cook Control is an optional Home Assistant dashboard and backend for supported
+Inkbird thermometers. Start with working thermometer
 entities from the [INT integration](https://github.com/zampix1/ha-inkbird-int14)
 or the [IHT integration](https://github.com/zampix1/ha-inkbird-iht2pb-local).
 Installing the driver through HACS does not install this bundle.
@@ -20,9 +20,37 @@ Installing the driver through HACS does not install this bundle.
 
 HA alerts and physical alarm settings are separate. Changing an HA target does
 not program the thermometer or its buzzer. A deliberate calibration or connection
-change on the device page can affect the readings available to HA. INT-14-BW
-has four food probes with ambient readings. IHT-2PB has a built-in tip and two
-external channels, not a fourth or ambient probe.
+change on the device page can affect the readings available to HA.
+
+## Food and chamber on one probe
+
+Cook Control groups readings by **physical probe**. The table shows the layouts
+it looks for, not a guarantee of live data: only temperature sensors exposed
+unambiguously by the installed driver are included. Discovery does not unlock
+hardware writes on other models.
+
+| Probe layout | What the readings mean |
+| --- | --- |
+| INT-14-BW, INT-14-BW_WH, ING14, INT-14P-BW | Four physical probes, each with one food (internal) reading and one ambient reading. Ambient measures the air near that probe. |
+| INT-12I-BW | Two probes, each with food and ambient readings. |
+| INT-12-BW | Probe 1 measures food and ambient; probe 2 measures food only. |
+| INT-14S-BW / INT-12E-BW | Four physical probes / two physical probes, respectively. On each, **Food 1** through **Food 4** are points along the same probe, not four dishes. **Ambient** is a fifth, separate reading. |
+| INT-11I-B | One food reading; no same-probe chamber sensor. |
+| IHT-2PB | The built-in tip, **External 1** and **External 2** each provide one temperature. The two wired external probes are not two points on the tip. None provides a second, same-probe chamber reading. |
+
+On a multi-point probe, select the food point to use for the dish target. The
+other points are not averaged into that reading or used as a fallback if it
+goes stale. When the same probe also measures ambient temperature, keep the
+**food target** and optionally set **chamber limits** for the air without
+assigning a second probe. For example, with a food target of **54 °C**, a chamber target
+of **120 °C with a tolerance of ±5 °C** means the same as entering a low of
+**115 °C** and a high of **125 °C**. Enter the tolerance as a positive
+temperature difference. Changing the chamber range does not change the food target.
+
+This is **monitoring, not temperature regulation**: HA can warn that the
+chamber is outside the range, but does not adjust a heater, fan or thermometer
+setpoint. If the assigned probe has no ambient sensor, a food point or a
+reading from another probe is not a substitute for same-probe chamber monitoring.
 
 ## First notification and final target
 

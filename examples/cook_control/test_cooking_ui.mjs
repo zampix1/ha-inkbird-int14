@@ -215,12 +215,17 @@ async function browserTests() {
     const row=(device,probe)=>page.locator('article[data-device="'+device+'"][data-probe="'+probe+'"]');
     const requests=()=>page.evaluate(()=>window.requests);
     const latest=async()=>{const r=(await requests()).at(-1);assert.equal(r.type,'inkbird_cook_control/command');return r;};
-    const snap=async(name,region)=>{
+    const snap=async(name,region,viewport)=>{
       const x=process.argv.find(a=>a.startsWith('--screenshots='));
-      if(!x) return;
+      const only=process.argv.find(a=>a.startsWith('--screenshot-only='))?.slice('--screenshot-only='.length);
+      if(!x || (only && only!==name)) return;
       const dir=resolve(x.slice('--screenshots='.length));await mkdir(dir,{recursive:true});
       const path=join(dir,name+'.png');
-      if(region) await region.screenshot({path});else await page.screenshot({path,fullPage:true});
+      const previous=page.viewportSize();
+      try {
+        if(viewport) await page.setViewportSize(viewport);
+        if(region) await region.screenshot({path});else await page.screenshot({path,fullPage:true});
+      } finally {if(viewport) await page.setViewportSize(previous);}
     };
     async function layout() {
       const bad=await page.evaluate(()=>{
@@ -309,6 +314,7 @@ async function browserTests() {
     await page.evaluate(()=>{window.panel.config={history:true};window.panel.openDraft({name:'Da storico',device_id:'portable',channel:'2',target:52});window.panel.config={};window.panel.render(true);});
     assert.equal(await fld('dish').inputValue(),'Da storico');assert.equal(await fld('event').inputValue(),'Da storico');await action('cancel').click();
     await alertTests(page,{action,fld,row,requests,latest,snap});
+    await groupedProbeTests(page,{action,fld,row,requests,latest,snap});
     assert.deepEqual(probeIssues,[],'Probe geometry regressions');
     assert.deepEqual(errors,[]);assert.deepEqual(denied,[]);console.log('PASS offline browser: 1180/390/320 px, atomic wizard, failed retry, per-dish actions and reminder timers, scoped close, concurrent edit and history reuse.');
   } finally {await browser.close();}
@@ -577,6 +583,142 @@ async function customAlertTests(page,{reset,action,fld,row,requests,services,che
   assert.equal(await enabled.isChecked(),false,'The descriptor, not a hardcoded ID or display name, supplies the preset default');
   await action('cancel').click();await checkNoWrites();
   console.log('PASS custom HA early alert: absolute C/F inputs, preview and bounds, preset descriptors, HA-only deltas and exact physical linking.');
+}
+async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
+  const reset=async(unit='C',capable=true)=>page.evaluate(({data,unit,capable})=>{
+    const p=window.panel, now=Date.now()/1000;
+    const multi=structuredClone(data.devices[0]);
+    Object.assign(multi,{id:'multi',model:'int14s_bw',alias:'Multi'});multi.cook.id=multi.session='session-multi';
+    data.devices.push(multi);
+    for(const d of data.devices) for(const l of d.layout) {
+      const c=d.channels[l.id], ids=d.id==='portable'?['temperature']:d.id==='multi'?['food_1','food_2','food_3','food_4','ambient']:['temperature','ambient'];
+      l.temperature_sensors=ids.map(id=>({id,group:id==='ambient'?'ambient':'food',entity:'sensor.'+d.id+'_'+l.id+'_'+id}));
+      c.sensor_readings=Object.fromEntries(ids.map((id,i)=>[id,{value:id==='ambient'?110:51+i,epoch:now-5}]));
+      if(d.id==='multi'){
+        c.sensor_readings.food_3.epoch=now-300;delete c.sensor_readings.food_4;
+        if(l.id==='1')c.food_sensor='food_2';
+        l.ambient_entity=null; // Only the descriptor grants a chamber reading.
+      }
+      if(d.id==='station' && l.id==='4'){
+        c.sensor_readings.temperature.epoch=now-300;c.sensor_readings.ambient.value=null;
+      }
+    }
+    data.capabilities={ha_early_alert:true,ha_early_alert_custom:true,grouped_probe_sensors:capable};
+    p.data=data;p.cookingDraft=null;p.error='';p.language='Italiano';p._hass.states['input_select.inkbird_unit'].state=unit;
+    window.requests=[];window.services=[];window.applyCook=true;window.remapOnSave=false;window.failPhysical=false;p.render(true);
+  },{data,unit,capable});
+  const free=(device,n)=>page.locator('.probe-pool li[data-device="'+device+'"][data-probe="'+n+'"]');
+  const assigned=(d,n)=>(n==='1' || (d!=='portable' && n==='2'))?row(d,n):free(d,n);
+  const start=async(device,n,target)=>{
+    await action('new').click();await fld('event').fill('Cena');await fld('dish').fill('Bistecca');await action('next').click();
+    await fld('assignment').selectOption(JSON.stringify([device,n]));await fld('target').fill(target);
+  };
+  const edit=(device,n)=>action('edit',row(device,n)).click();
+  const submit=()=>action('submit').click(),next=()=>action('next').click();
+  const chamber=fld('chamber_enabled'),food=fld('food_sensor');
+  const noHardware=async()=>assert.deepEqual(await page.evaluate(()=>window.services),[]);
+  const rule={source:'ambient',mode:'target',target:110,tolerance:5,low:105,high:115,delay:2,margin:1};
+  await reset();
+  for(const [device,count] of [['station',4],['portable',3],['multi',4]])for(let n=1;n<=count;n++){
+    const host=assigned(device,String(n));
+    assert.equal(await host.locator('.cook-probe svg').count(),1,device+' physical probe '+n);
+    const foodPoints=host.locator('[data-sensor-group="food"]');
+    assert.match(await foodPoints.innerText(),/Cuore/);
+    assert.equal(await foodPoints.locator('[data-sensor-id]').count(),device==='multi'?4:1);
+    assert.equal(await host.locator('[data-sensor-group="ambient"]').count(),device==='portable'?0:1);
+    if(device==='portable')assert.match(await host.locator('svg.probe-figure').getAttribute('aria-label'),n===1?/built-in tip/:/external probe/);
+  }
+  assert.match(await free('station','4').locator('[data-sensor-id=temperature]').innerText(),/51\.0°C.*Non recente/);
+  assert.match(await free('station','4').locator('[data-sensor-id=ambient]').innerText(),/Offline/);
+  assert.match(await row('multi','1').locator('.dish-stats').innerText(),/Cuore 2\s+52\.0°C/);
+  assert.match(await free('multi','3').locator('[data-sensor-id=food_3]').innerText(),/53\.0°C.*Non recente/);
+  assert.match(await free('multi','3').locator('[data-sensor-id=food_4]').innerText(),/Offline/);
+  assert.match(await free('multi','3').locator('[data-sensor-group=ambient]').innerText(),/Testa esterna \(camera\)[\s\S]*110\.0°C.*Aggiornata/);
+  await page.evaluate(()=>{window.panel.language='English';window.panel.render(true);});
+  assert.match(await row('multi','1').innerText(),/External head \(chamber\)/);
+  assert.match(await free('multi','3').locator('[data-sensor-id=food_3]').innerText(),/Stale/);
+  await start('portable','2','54');assert.equal(await chamber.count(),0);assert.equal(await food.count(),0);
+  assert.doesNotMatch(await fld('role').innerText(),/core and chamber/i);
+  assert.equal(await fld('prealarm').count(),0);await action('cancel').click();
+
+  // Both streams use the same output ID. Only the notice ID distinguishes a retry.
+  await page.evaluate(()=>{
+    const c=window.panel.data.devices[0].channels[1];
+    c.notice_id='food-notice';c.delivery=[{id:'ha',label:'Food output',state:'error'}];
+    c.chamber_notice_id='room-notice';c.chamber_delivery=[{id:'ha',label:'Room output',state:'unknown'}];
+    window.panel.render(true);
+  });
+  const dish=row('station','1'),primary=dish.locator('[data-section^="delivery:"]'),room=dish.locator('[data-section^="chamber-delivery:"]');
+  await primary.locator('summary').click();await room.locator('summary').click();
+  assert.match(await primary.innerText(),/Food core[\s\S]*Food output/);assert.doesNotMatch(await primary.innerText(),/Room output/);
+  assert.match(await room.innerText(),/External head \(chamber\)[\s\S]*Room output/);assert.doesNotMatch(await room.innerText(),/Food output/);
+  await action('retry',room).click();await action('retry',primary).click();
+  assert.deepEqual((await requests()).map(r=>[r.action,r.payload]),[['retry',{notice_id:'room-notice',output_id:'ha'}],['retry',{notice_id:'food-notice',output_id:'ha'}]]);
+  await page.evaluate(()=>{window.panel.data.devices[0].channels[1].chamber_notice_id='new-room-notice';});
+  await action('retry',room).click();assert.equal((await requests()).length,2,'A stale chamber button cannot retry a newer notice');
+  await page.evaluate(()=>{window.panel.data.devices[0].channels[1].delivery=[];window.panel.render(true);});
+  assert.equal(await primary.count(),0);await action('retry',room).click();
+  assert.deepEqual((await latest()).payload,{notice_id:'new-room-notice',output_id:'ha'});
+
+  for(const [unit,target,center,tolerance,review] of [['C','54','110','5','105.0°C – 115.0°C'],['F','129.2','230','9','221.0°F – 239.0°F']]){
+    await reset(unit);await start('multi','3',target);assert.equal(await fld('prealarm').count(),0);
+    assert.deepEqual(await fld('role').locator('option').allTextContents(),['Pietanza (cuore e camera)','Solo camera / affumicatura']);
+    assert.equal(await food.inputValue(),'food_1');
+    assert.deepEqual(await food.locator('option').evaluateAll(nodes=>nodes.map(n=>n.value)),['food_1','food_2','food_3','food_4']);
+    for(const id of ['food_3','food_4']){
+      await food.selectOption(id);await next();assert.match(await page.getByRole('alert').innerText(),/non ha letture recenti/);
+    }
+    await food.selectOption('food_2');await chamber.check();assert.equal(await fld('chamber_target').inputValue(),'');
+    assert.equal(await fld('chamber_delay').isVisible(),false);assert.equal(await fld('chamber_margin').isVisible(),false);
+    assert.equal(await fld('chamber_tolerance').inputValue(),'');await next();assert.match(await page.getByRole('alert').innerText(),/tolleranza/);
+    await fld('chamber_target').fill(center);await fld('chamber_tolerance').fill(tolerance);await next();
+    const summary=await page.locator('.cook-review').innerText();
+    assert.match(summary,/Cuore 2/);assert.match(summary,/Testa esterna \(camera\)/);
+    assert.ok(summary.includes(review));assert.ok(summary.includes(center+'.0°'+unit+' ± '+tolerance+' °'+unit));
+    if(unit==='C')await snap('cook-heart-chamber',page.locator('.cook-form'),{width:840,height:720});
+    assert.deepEqual(await requests(),[]);await noHardware();
+    await page.evaluate(()=>window.panel.data.devices[2].channels[3].sensor_readings.ambient.epoch=0);
+    await submit();assert.match(await page.getByRole('alert').innerText(),/camera non ha letture recenti/);assert.deepEqual(await requests(),[]);
+    await page.evaluate(()=>window.panel.data.devices[2].channels[3].sensor_readings.ambient.epoch=Date.now()/1000);
+    await submit();
+    assert.deepEqual(await latest(),{type:'inkbird_cook_control/command',action:'start_dish',payload:{device_id:'multi',channel:'3',
+      expected_session:'session-multi',expected_generation:1,name:'Cena',hours:24,settings:{name:'Bistecca',target:54,armed:true,
+        band:null,rest_auto:false,rest_minutes:null,stall:{enabled:false},food_sensor:'food_2',chamber_band:rule}}});
+    await edit('multi','3');assert.equal(await food.inputValue(),'food_2');assert.equal(await fld('chamber_mode').inputValue(),'target');
+    assert.equal(await fld('chamber_target').inputValue(),center);assert.equal(await fld('chamber_tolerance').inputValue(),tolerance);
+    await submit();assert.equal((await requests()).length,1,'Hydration must not send a configure');
+    await edit('multi','3');await food.selectOption('food_1');await submit();
+    assert.deepEqual((await latest()).payload.settings,{food_sensor:'food_1'},'Sensor-only edit preserves chamber settings');
+    await edit('multi','3');await fld('chamber_mode').selectOption('range');
+    await fld('chamber_low').fill('120');await fld('chamber_high').fill('120');await submit();
+    assert.match(await page.getByRole('alert').innerText(),/limiti camera/);
+    await fld('chamber_low').fill(unit==='C'?'90':'194');await fld('chamber_high').fill(unit==='C'?'120':'248');await submit();
+    assert.deepEqual((await latest()).payload.settings,{chamber_band:{source:'ambient',low:90,high:120,delay:2,margin:1}});
+    await edit('multi','3');assert.equal(await fld('chamber_mode').inputValue(),'range');await chamber.uncheck();await submit();
+    assert.deepEqual((await latest()).payload.settings,{chamber_band:null});await noHardware();
+  }
+  await reset();await start('station','3','54');await chamber.check();
+  await fld('chamber_target').fill('110');await fld('chamber_tolerance').fill('1');await next();await submit();
+  assert.deepEqual((await latest()).payload.settings.chamber_band,{...rule,tolerance:1,low:109,high:111,margin:0.5});
+  await edit('station','3');await fld('chamber_mode').selectOption('range');
+  await fld('chamber_low').fill('109.1234567');await fld('chamber_high').fill('109.2234567');await submit();
+  const narrow=(await latest()).payload.settings.chamber_band;
+  assert.equal(narrow.low,109.1234567);assert.equal(narrow.high,109.2234567);assert.equal(narrow.margin,(narrow.high-narrow.low)/4);
+  await edit('station','3');await page.locator('[data-section=chamber-options] summary').click();await fld('chamber_margin').fill('0.01');await submit();
+  assert.deepEqual((await latest()).payload.settings,{chamber_band:{...narrow,margin:0.01}});
+  await reset();await start('multi','3','54');await fld('role').selectOption('band');
+  assert.equal(await chamber.count(),0);await fld('source').selectOption('ambient');await fld('high').fill('112');
+  await next();assert.match(await page.locator('.cook-review').innerText(),/Testa esterna \(camera\)/);await submit();
+  const standalone=(await latest()).payload.settings;
+  assert.deepEqual(standalone.band,{source:'ambient',low:null,high:112,delay:2,margin:1});assert.equal('chamber_band' in standalone,false);
+  for(const capable of [true,false]){
+    await reset('C',capable);await start('multi','3','54');
+    assert.equal(await chamber.count(),Number(capable));assert.equal(await food.count(),Number(capable));
+    await next();await submit();const req=await latest();assert.equal(req.action,'start_dish');
+    assert.ok(!('food_sensor' in req.payload.settings) && !('chamber_band' in req.payload.settings),'Defaults and legacy backends send neither key');
+    await noHardware();
+  }
+  console.log('PASS grouped probes: IHT tip and wired channels, four paired INT14 probes, individual point freshness, simultaneous food/chamber rules, C/F round trips and legacy writes.');
 }
 if(process.argv.includes('--browser')) await browserTests();
 

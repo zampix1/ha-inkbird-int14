@@ -1,6 +1,17 @@
 # Changelog
 
-## Cook Control 1.4.0 - adjustable early alerts
+## Cook Control 1.4.0 - food and chamber monitoring, adjustable early alerts
+
+- On a probe with both sensors, monitor **the food and the cooking chamber at
+  the same time**. Keep the final food temperature and its early alert; set a
+  chamber range independently, either as minimum/maximum or as a target with an
+  explicit tolerance. For example, 110 °C ±5 °C means 105–115 °C at the
+  exposed probe head. These are HA alerts, not a command to a heating element.
+- Readings are grouped by **physical probe**, then by food and chamber. An
+  INT-14-BW station has four probes, not eight probes; an INT-14S-BW probe can
+  expose four distinct food readings plus chamber. Choose the food point to
+  monitor rather than silently averaging it. Only mapped, registered sensors are
+  offered. The external wired probes of an IHT-2PB are not ambient sensors.
 
 - When starting or editing a dish, enter the **temperature at which Home Assistant
   should notify you**, or use the slider. Both follow the displayed unit (°C or

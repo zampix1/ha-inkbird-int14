@@ -12,6 +12,62 @@ The public [1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/down
 was **not installed on a live Home Assistant as part of these checks**.
 The installed versions and physical observations below are historical.
 
+### Grouped probes and chamber monitoring
+
+The [driver profiles](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/model_profiles.md)
+distinguish physical probes, food measuring points and ambient channels. A
+catalogued layout is not evidence that Cook Control can discover it or that a
+thermometer accepts writes. In particular, two external IHT-2PB probes do not
+constitute a multi-point probe with an ambient channel.
+
+The combined case is **one dish on one physical probe**: the food target uses
+one food point; the independent chamber alert uses that probe's ambient sensor.
+A chamber target of 120 °C with an explicit ±5 °C tolerance and limits of
+115–125 °C describe the same interval. Neither form changes the food target
+or regulates the heat source.
+
+Two checks were run offline:
+
+- With a simulated HA entity registry, discovery matched the nine INT layouts
+  listed in the [guide](README.md#food-and-chamber-on-one-probe) and the three
+  distinct IHT-2PB channels. Four catalog-only profiles were excluded. Missing
+  or ambiguous sensor entries were not replaced with guessed readings.
+- With a simulated clock, the engine used **Food 3** for a 54 °C target even
+  when the other food points were hotter. It emitted both a food-target notice
+  and a chamber notice on the same tick: high at 126 °C in target-and-tolerance
+  mode, low at 114 °C with explicit limits. Missing, zero and inconsistent
+  target-mode tolerances were rejected. These are engine notices, not evidence
+  of delivery to a phone or thermometer.
+
+#### Read-only discovery against a live registry
+
+The local candidate classified the live HA entity registry in memory, without
+changing it. It grouped four INT-14-BW station probes, each with a food reading
+and an ambient reading, and two IHT-2PB handhelds, each with three food-only
+probes (built-in tip and two wired probes). This verifies entity grouping for
+those layouts, not fresh measurements or discovery of a live multi-point model.
+
+**INT-14-BW freshness limit:** If a point has no measurement timestamp, Cook
+Control can use the latest station BLE/LAN packet time to estimate the freshness
+of that point's reported value. When a probe connection entity is available, it
+must report connected for this estimate; without one, the connection is unverified.
+A packet can carry non-temperature data: its time is **not** a per-sensor
+measurement time or proof that food and ambient were sampled together. It does
+not override a stale or invalid per-point timestamp, supply a missing temperature,
+or substitute a reading from another point or probe.
+
+#### Fixture alerts through live notification services
+
+Two fixture-generated messages, a **48 °C food early alert** and a **116 °C
+chamber-high alert**, went through the local candidate's `delivery.plan` and
+`delivery.send` into real HA notification services. HA and the configured Alexa
+outputs accepted both messages. The TV was off and was skipped. No listener
+confirmed hearing either announcement; service acceptance alone does not establish
+audible playback.
+
+The temperatures came from the fixture, not a live threshold crossing. No
+1.4.0 installation or thermometer actuation was part of these checks.
+
 ## Cook Control 1.3.0, 2026-12-03
 
 - The Italian preset update (`1.3.0-it.1` frontend) was installed and the

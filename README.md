@@ -23,7 +23,7 @@ Use your **INT-14-BW and IHT-2PB thermometers together**. Each keeps its own foo
 
 *Cook Control 1.2 preview with sample readings. Tap to enlarge, or see the [IHT-2PB mobile view](https://raw.githubusercontent.com/zampix1/ha-inkbird-int14/main/docs/images/cook-control-multi-iht.png).*
 
-**Your food names, not device codes.** Call a probe "Brisket" and that is the name used in its announcement. INT-14-BW shows four probes with food and ambient readings. Each IHT-2PB shows its built-in tip and two wired probes, through the [separate IHT integration](https://github.com/zampix1/ha-inkbird-iht2pb-local). Other INT layouts are not mapped by Cook Control yet.
+**One probe, more than one reading.** On each INT-14-BW probe, the tip monitors the food and the exposed head monitors the cooking chamber. Set a food target and a chamber range together. On supported multi-point probes, choose which food sensor to follow; the chamber sensor stays separate. Each IHT-2PB has a built-in tip and two separate wired probes via the [IHT integration](https://github.com/zampix1/ha-inkbird-iht2pb-local). Cook Control does not invent a chamber reading for them.
 
 **Keep the cook, not just the current temperature.** Start a named session, then revisit its graph, target changes and alerts in History. Download readings as CSV or the full session as JSON. Archives stay in HA, independently of Recorder cleanup.
 

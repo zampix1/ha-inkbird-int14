@@ -42,7 +42,20 @@ try{
       const station={id:'a',alias:'Station BBQ',model:'int14_bw',inspection:['sensor.station_base_battery','button.station_request_snapshot'],
         layout:[{id:'1',name:'Probe 1',entity:'sensor.renamed_probe',control_entities:['number.station_probe_1_target_high_command','number.station_probe_1_advance_command']}],channels:{1:{name:'Dinner',armed:false}}};
       const handheld={id:'b',alias:'Termometro portatile cucina',model:'iht2pb',inspection:[],layout:[{id:'1',name:'Built-in tip',entity:'sensor.renamed_probe'}],channels:{1:{name:'Old dinner'}}};
-      const snapshot={devices:[station,handheld],history:[],tests:[
+      states['sensor.station_head']=state('113');
+      station.layout[0].ambient_entity='sensor.station_head';
+      for (let n=2;n<=4;n++){
+        const id='number.station_probe_'+n+'_advance_command';
+        states[id]=state('18');
+        station.layout.push({id:String(n),name:'Probe '+n,entity:'sensor.other_'+n,control_entities:[id]});
+        station.channels[n]={name:'Probe '+n,armed:false};
+      }
+      const points=[1,2,3,4].map(n=>({id:'food_'+n,group:'food',entity:'sensor.point_'+n}));
+      for (const [i,p] of points.entries()) states[p.entity]=state(String(48+i));
+      const multi={id:'c',alias:'Multi',model:'int14s_bw',inspection:[],layout:[{id:'2',name:'Probe 2',
+        entity:points[0].entity,ambient_entity:'sensor.station_head',
+        temperature_sensors:[...points,{id:'ambient',group:'ambient',entity:'sensor.station_head'}]}],channels:{2:{name:'Probe 2'}}};
+      const snapshot={devices:[station,handheld,multi],history:[],tests:[
         {id:'old',created:1,device_name:'Station BBQ',outputs:[{id:'voice',state:'disabled'}]},
         {id:'last',created:2,device_name:'Station BBQ',outputs:[{id:'ha',state:'accepted'},{id:'tv',state:'error',error:'ConnectionError'}]}]};
       window.writes=[];
@@ -86,10 +99,12 @@ try{
         }else if(view==='probes'){
           await page.getByRole('heading',{name:it?'Sonda 1':'Probe 1',exact:true}).waitFor();
           await page.getByText(it?'Temperatura al cuore':'Food temperature',{exact:true}).waitFor();
+          const chamber=page.getByText(it?'Camera (testa della sonda)':'Chamber (probe head)',{exact:true});
+          await chamber.waitFor();
           await page.getByText(it?'Imposta limite superiore fisico':'Set physical upper limit',{exact:true}).waitFor();
           assert.equal(await page.locator('[data-section=native]').count(),0);
           await page.getByText(it?'Richiedi letture al dispositivo':'Request device readings',{exact:true}).waitFor();
-          const lead=page.locator('select[data-prealarm]');
+          const lead=page.locator('select[data-prealarm="1"]');
           assert.equal(await lead.count(),1);
           assert.equal(await lead.inputValue(),'18');
           assert.deepEqual(await lead.locator('option').allTextContents(),[it?'Disattivato':'Off',...[10,20,30,40].map(n=>n+' °C '+(it?'prima':'before'))]);
@@ -103,7 +118,14 @@ try{
           await page.locator('#device').selectOption('b');
           await page.getByRole('heading',{name:it?'Punta integrata':'Built-in tip',exact:true}).waitFor();
           assert.equal(await lead.count(),0);
+          assert.equal(await chamber.count(),0);
           assert.equal(await page.getByText('Dinner',{exact:true}).count(),0);
+          await page.locator('#device').selectOption('c');
+          await page.getByRole('heading',{name:it?'Sonda 2':'Probe 2',exact:true}).waitFor();
+          assert.equal(await page.locator('.device-detail').count(),1);
+          for(let n=1;n<=4;n++)await page.getByText((it?'Cuore ':'Food core ')+n,{exact:true}).waitFor();
+          await chamber.waitFor();
+          assert.equal(await lead.count(),0);
           await page.locator('#device').selectOption('a');
           assert.equal(await page.evaluate(()=>window.writes.length),0);
         }else{

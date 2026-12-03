@@ -3,7 +3,7 @@
 [Scarica lo ZIP di Cook Control 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
 
 Cook Control aggiunge a Home Assistant una plancia e un backend facoltativi per
-la station INT-14-BW o il portatile IHT-2PB. Prima verifica che il termometro
+i termometri Inkbird supportati. Prima verifica che il termometro
 abbia già entità funzionanti tramite l'[integrazione INT](https://github.com/zampix1/ha-inkbird-int14)
 o l'[integrazione IHT](https://github.com/zampix1/ha-inkbird-iht2pb-local).
 Installare il driver con HACS non installa questo pacchetto.
@@ -12,17 +12,46 @@ Installare il driver con HACS non installa questo pacchetto.
 
 | Destinazione | Cosa trovi |
 | --- | --- |
-| **Cotture (HA)** | Tutte le pietanze in corso. Da **Nuova cottura** scegli la sonda, controlla obiettivo, avvisi e scadenza, poi conferma. Una bozza non arma una sonda. Terminare una pietanza e' diverso dal chiudere l'intera cottura. |
+| **Cotture (HA)** | Tutte le pietanze in corso. Da **Nuova cottura** scegli la sonda, controlla obiettivo, avvisi e scadenza, poi conferma. Una bozza non arma una sonda. Terminare una pietanza è diverso dal chiudere l'intera cottura. |
 | **Termometri fisici** (seconda scheda) | Seleziona il termometro per vedere insieme letture e controlli nativi. Per ogni sonda le impostazioni fisiche disponibili sono accanto alle letture; il preavviso INT-14-BW ha un solo selettore, senza il doppione numerico. La punta integrata e le sonde esterne IHT mantengono il proprio nome. |
 | **Preset** | Sia la libreria sia **Nuova cottura** distinguono **I miei preset**, **Preset delle pietanze** e **Affumicatura e camera di cottura**. Salvare un preset non cambia la cottura; usarlo prepara una bozza da controllare. |
 | **Storico** | Cerca le sessioni concluse per data, pietanza o termometro. Apri il dettaglio per letture, eventi ed esportazione. Riutilizzare una sessione non cambia l'archivio. |
-| **Impostazioni** (ingranaggio) | **Avvisi** raccoglie destinatari e valori predefiniti. **Termometri** riporta alla seconda scheda; **Preferenze** raggruppa lingua, unita' e aspetto. **Impostazioni avanzate** contiene i valori tecnici inseribili a mano. |
+| **Impostazioni** (ingranaggio) | **Avvisi** raccoglie destinatari e valori predefiniti. **Termometri** riporta alla seconda scheda; **Preferenze** raggruppa lingua, unità e aspetto. **Impostazioni avanzate** contiene i valori tecnici inseribili a mano. |
 
 Gli avvisi HA e gli allarmi fisici sono distinti. Cambiare l'obiettivo della
 cottura non programma il termometro o il suo cicalino. Una modifica esplicita di
-calibrazione o connessione puo' invece influire sulle letture usate da HA.
-Sulla station INT-14-BW ci sono quattro sonde con cuore e ambiente; sull'IHT-2PB
-ci sono punta integrata e due esterne, senza una quarta sonda o un sensore ambiente.
+calibrazione o connessione può invece influire sulle letture usate da HA.
+
+## Pietanza e camera sulla stessa sonda
+
+Cook Control raggruppa le letture per **sonda fisica**. La tabella mostra quali
+sensori cerca per ciascun modello: compaiono solo quelli esposti dal driver
+installato e identificati senza ambiguità. Riconoscere il modello non abilita
+nuovi comandi hardware.
+
+| Tipo di sonda | Come leggere i valori |
+| --- | --- |
+| INT-14-BW, INT-14-BW_WH, ING14, INT-14P-BW | Quattro sonde fisiche, ciascuna con una lettura interna della pietanza e una ambiente, cioè dell'aria vicino alla sonda. |
+| INT-12I-BW | Due sonde, ciascuna con una lettura nel cibo e una ambiente. |
+| INT-12-BW | La sonda 1 misura cibo e ambiente; la sonda 2 misura solo il cibo. |
+| INT-14S-BW / INT-12E-BW | Rispettivamente quattro e due sonde fisiche. Su ciascuna, **Food 1**–**Food 4** sono punti lungo la stessa sonda, non quattro pietanze. **Ambiente** è una quinta lettura, distinta. |
+| INT-11I-B | Un solo punto nel cibo; nessun sensore camera sulla stessa sonda. |
+| IHT-2PB | La punta integrata, **Esterna 1** ed **Esterna 2** misurano una temperatura ciascuna. Le due esterne sono sonde cablate distinte, non due punti di misura della punta integrata. Nessuna delle tre fornisce anche la temperatura della camera. |
+
+Su una sonda multipunto scegli quale punto usare per l'obiettivo della pietanza.
+Gli altri punti non vengono mediati né usati al suo posto se la lettura non è
+recente. Se la stessa sonda misura anche l'aria, puoi mantenere l'**obiettivo
+della pietanza** e sorvegliare un **intervallo per la camera** senza impegnare
+una seconda sonda. Per esempio, con un obiettivo al cuore di **54 °C**, impostare
+la camera a **120 °C con tolleranza ±5 °C** equivale a indicare **115 °C come
+minimo** e **125 °C come massimo**. Indica esplicitamente la tolleranza come
+differenza di temperatura positiva. Modificare l'intervallo della camera
+non modifica l'obiettivo al cuore.
+
+È **monitoraggio, non termoregolazione**: HA può segnalare che la camera è fuori
+intervallo, ma non comanda resistenze o ventole e non imposta il termostato.
+Se manca il sensore ambiente, né un punto di misura nel cibo né la lettura di
+un'altra sonda possono sostituirlo nel monitoraggio sulla stessa sonda.
 
 ## Prima notifica e obiettivo finale
 
@@ -64,7 +93,7 @@ che non attesta un'installazione della 1.4.0 o il funzionamento del cicalino.
 
 Home Assistant riceve sempre una notifica persistente. In **Impostazioni > Avvisi**
 puoi scegliere una destinazione aggiuntiva, un altoparlante o gruppo per gli
-annunci vocali e un televisore per i messaggi silenziosi. Per piu' Echo, dai
+annunci vocali e un televisore per i messaggi silenziosi. Per più Echo, dai
 un nome al gruppo annunci, seleziona e salva gli altoparlanti, poi scegli il gruppo
 come uscita vocale. Alexa nativa usa Alexa Media Player, non OpenAI. Se manca
 una destinazione, aggiorna l'elenco altoparlanti o modifica i valori tecnici
@@ -74,7 +103,7 @@ non invia prove.
 
 Alexa usa il nome della pietanza e la temperatura raggiunta,
 non un ID tecnico. Senza nome usa il canale fisico e il nome del termometro.
-Gli annunci Fahrenheit indicano l'unita'. La scelta C/F in Preferenze modifica
+Gli annunci Fahrenheit indicano l'unità. La scelta C/F in Preferenze modifica
 la visualizzazione, non le soglie memorizzate; le colonne CSV in `_c` sono in
 Celsius. La freschezza per sonda IHT richiede un driver che esponga
 `temperature_update_epoch`; con un driver precedente resta il timestamp del

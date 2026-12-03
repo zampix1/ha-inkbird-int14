@@ -2,6 +2,21 @@ import assert from 'node:assert/strict';
 import {selectedDevice,csv,loadHistory,series,escape,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta} from './www/inkbird-int/inkbird-cook-session.mjs';
 import {devices,channelEntity,connection,renderDiagram,devicePicker} from './www/inkbird-int/inkbird-int-cook-model.mjs';
 import {dial,probeFigure,sparkline,probeColor} from './www/inkbird-int/inkbird-cook-visuals.mjs';
+import {prealarmReady,writePrealarm} from './www/inkbird-int/inkbird-cook-equipment.mjs';
+
+// The native INT command includes all four physical probes, not all sensing points.
+{
+  const layout=Array.from({length:4},(_,i)=>({id:String(i+1),prealarm_entity:'number.renamed_'+i,control_entities:['number.renamed_'+i]}));
+  const writes=[], hass={states:Object.fromEntries(layout.map(l=>[l.prealarm_entity,{state:'18'}])),callService:(...args)=>writes.push(args)};
+  const station={model:'int14_bw',layout};
+  assert.ok(prealarmReady(hass,station));
+  for(const rows of [layout.slice(0,3),[layout[0],layout[1],layout[2],layout[2]]]){
+    const partial={...station,layout:rows};
+    assert.equal(prealarmReady(hass,partial),false);
+    await assert.rejects(writePrealarm(hass,partial,layout[0],36));
+  }
+  assert.equal(writes.length,0);
+}
 
 const oldSingleCook=class{};
 const registry=new Map([['ll-strategy-dashboard-inkbird-int-cook-control',oldSingleCook]]);
