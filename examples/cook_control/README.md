@@ -1,6 +1,8 @@
-# Inkbird Cook Control 1.4.0
+# Inkbird Cook Control
 
-[Download the Cook Control 1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
+[Published 1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
+
+The installation steps are for the published **1.4.0 ZIP**. The simpler oven setup and **First point / Average** options were tested in a private development build (`1.4.1b1`); they are not in that ZIP.
 
 Cook Control is an optional Home Assistant dashboard and backend for supported
 Inkbird thermometers. Start with working thermometer
@@ -22,12 +24,33 @@ HA alerts and physical alarm settings are separate. Changing an HA target does
 not program the thermometer or its buzzer. A deliberate calibration or connection
 change on the device page can affect the readings available to HA.
 
+## Which reading do I use?
+
+**If you installed the 1.4.0 ZIP**, the oven-only form asks for a **Reading source**. **Ambient sensor** means the exposed head of the selected wireless probe. **Dedicated probe** means the primary reading of the probe you already selected; it does not select a second probe. Use that option with an IHT-2PB **external wired** probe placed in the oven. Do not use a wireless food tip to measure oven air.
+
+**In the development build**, open **New cook** or edit a dish. Choose the assigned probe, then answer **What are you monitoring?** when the probe supports both roles:
+
+| What you want to monitor | What to select |
+| --- | --- |
+| Food, optionally with an oven alert | **Food**. Set the food core target. If the probe also has an ambient head, enable oven/BBQ range monitoring and enter the limits. No second probe is needed. |
+| Just the oven or BBQ | **Oven/BBQ only**. A wireless station uses only the exposed head. On the IHT-2PB, assign **External 1** or **External 2** to this job; the built-in tip is not an oven probe. |
+
+If you still see **Reading source** on 1.4.0, that is expected. If you have already installed the newer frontend, reload the dashboard tab (Ctrl+F5 on desktop) and reopen the form. Reloading does not upgrade the installed version.
+
 ## Food and chamber on one probe
+
+**With an INT-14-BW station:** insert the tip into the food past the engraved line and keep the head exposed. The tip measures food (−10 to 100 °C); only the head measures air (0 to 300 °C). One probe can track a 54 °C food target and a 105–115 °C oven range. Even when monitoring only the oven, do not leave the whole wireless probe on the grate. [INKBIRD INT-14-BW manual, probe placement](https://www.inkbird.com/cdn/shop/files/INT-14-BW_English_manual_V5.0.pdf#page=14).
+
+**With an IHT-2PB instant-read thermometer:** use one of the two **wired** probes for the oven, not the fold-out tip. You can put one wired probe in the food and use the other for the oven; each measures only where you place it. Their measuring range is −50 to 300 °C. Keep the handheld unit outside and the cables away from flames. [INKBIRD IHT-2PB manual, external probes](https://www.inkbird.com/cdn/shop/files/IHT-2PB_English_Product_Manual.pdf#page=26).
+
+**Oven/BBQ only:** to measure the air at one spot on the grate with the station, one option is to insert the tip past its mark into a large enough potato. Keep the head exposed, clear of the grate and flames. Set just the oven limits: the potato temperature must not trigger a food alert.
 
 Cook Control groups readings by **physical probe**. The table shows the layouts
 it looks for, not a guarantee of live data: only temperature sensors exposed
 unambiguously by the installed driver are included. Discovery does not unlock
 hardware writes on other models.
+
+For measuring ranges and mapped channels, see the [station and community-tested models](PROBE_LIMITS.md) and [experimental and catalog-only variants](PROBE_LIMITS_VARIANTS.md).
 
 | Probe layout | What the readings mean |
 | --- | --- |
@@ -36,11 +59,16 @@ hardware writes on other models.
 | INT-12-BW | Probe 1 measures food and ambient; probe 2 measures food only. |
 | INT-14S-BW / INT-12E-BW | Four physical probes / two physical probes, respectively. On each, **Food 1** through **Food 4** are points along the same probe, not four dishes. **Ambient** is a fifth, separate reading. |
 | INT-11I-B | One food reading; no same-probe chamber sensor. |
-| IHT-2PB | The built-in tip, **External 1** and **External 2** each provide one temperature. The two wired external probes are not two points on the tip. None provides a second, same-probe chamber reading. |
+| IHT-2PB | **Built-in tip** for spot checks; **External 1** and **External 2** for food or oven temperature depending on placement. One reading per probe. |
 
-On a multi-point probe, select the food point to use for the dish target. The
-other points are not averaged into that reading or used as a fallback if it
-goes stale. When the same probe also measures ambient temperature, keep the
+On INT-14S-BW and INT-12E-BW, set **one food target**. For new cooks, choose when Home Assistant should notify you:
+
+- **First point** (default): notify as soon as a current food point reaches the target. For a 54 °C target with readings of 54, 53, 50 and 48 °C, the alert fires immediately and reports a low of 48 °C and a high of 54 °C.
+- **Average of all four points**: the same readings average 51.25 °C and do not trigger the alert. At 59, 53, 52 and 52 °C, the average reaches 54 °C and the alert reports the low of 52 °C and high of 59 °C. If a current point is missing, HA does not calculate a partial average.
+
+Low and high are readings, not extra targets. The head never counts towards either calculation. Existing cooks set to a specific food point keep using it. These are HA rules and do not change the station's physical alarm.
+
+When the same probe also measures ambient temperature, keep the
 **food target** and optionally set **chamber limits** for the air without
 assigning a second probe. For example, with a food target of **54 °C**, a chamber target
 of **120 °C with a tolerance of ±5 °C** means the same as entering a low of
@@ -83,9 +111,7 @@ station cannot report the prealarm settings for all probes, Cook Control
 does not guess the missing values or send the physical update. A saved HA
 setting alone does not confirm a write to the thermometer.
 
-The live UI check used the earlier `ui.5` draft and was cancelled before
-starting a cook. See the [validation history](VALIDATION.md) for what was
-tested offline on 1.4.0; this is not a live installation or hardware test of 1.4.0.
+The [validation history](VALIDATION.md) separates the earlier draft UI check, offline alert tests and the live installation of the private build. Installation and probe discovery do not confirm a physical buzzer or speaker announcement.
 
 ## Notifications and access
 

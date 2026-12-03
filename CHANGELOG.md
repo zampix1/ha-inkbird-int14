@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased - Cook Control
+
+- INT-14S-BW and INT-12E-BW need one food target, not one per measuring point.
+  New cooks notify when the first food point reaches the target by default, or
+  when the average of all four current food points reaches it. The target alert
+  includes the coldest and hottest food readings. The exposed head is separate.
+- Chamber monitoring on a wireless probe uses its exposed head, never a food
+  sensor, even for a chamber-only cook or smoking preset. On the IHT-2PB,
+  either external wired probe can be assigned to the oven; the fold-out tip cannot.
+  The Italian and English guides distinguish these setups and link the manufacturer’s manuals.
+- The guides explain the published 1.4.0 **Reading source** menu as well as the
+  newer **Food / Oven/BBQ only** workflow. The validation log records the private
+  installation separately from simulated multi-point and notification tests.
+
 ## Cook Control 1.4.0 - food and chamber monitoring, adjustable early alerts
 
 - On a probe with both sensors, monitor **the food and the cooking chamber at

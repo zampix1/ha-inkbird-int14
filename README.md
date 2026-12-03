@@ -23,7 +23,9 @@ Use your **INT-14-BW and IHT-2PB thermometers together**. Each keeps its own foo
 
 *Cook Control 1.2 preview with sample readings. Tap to enlarge, or see the [IHT-2PB mobile view](https://raw.githubusercontent.com/zampix1/ha-inkbird-int14/main/docs/images/cook-control-multi-iht.png).*
 
-**One probe, more than one reading.** On each INT-14-BW probe, the tip monitors the food and the exposed head monitors the cooking chamber. Set a food target and a chamber range together. On supported multi-point probes, choose which food sensor to follow; the chamber sensor stays separate. Each IHT-2PB has a built-in tip and two separate wired probes via the [IHT integration](https://github.com/zampix1/ha-inkbird-iht2pb-local). Cook Control does not invent a chamber reading for them.
+**One station probe can watch both the food and the oven.** On the INT-14-BW, set the food target for the tip and an optional oven range for the exposed head. In the 1.4.0 oven-only form, **Ambient sensor** means that head. On the [IHT-2PB](https://github.com/zampix1/ha-inkbird-iht2pb-local), use an external wired probe to measure oven air, not the fold-out tip. Each IHT probe gives one reading, not a food/oven pair.
+
+**In development (not in the 1.4.0 ZIP):** choose **Food** or **Oven/BBQ only** instead of choosing a reading source. On INT-14S-BW and INT-12E-BW, one food target can notify on the first point to reach it or on the average of all four. The notification reports the coldest and hottest food points; the oven reading is separate. [Which option to use](examples/cook_control/README.md#which-reading-do-i-use).
 
 **Keep the cook, not just the current temperature.** Start a named session, then revisit its graph, target changes and alerts in History. Download readings as CSV or the full session as JSON. Archives stay in HA, independently of Recorder cleanup.
 
