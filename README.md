@@ -84,6 +84,8 @@ For transport selection, available controls and diagnostics, see the [configurat
 
 [User guides](https://github.com/zampix1/ha-inkbird-int14/wiki) &nbsp; / &nbsp; [Ask a question](https://github.com/zampix1/ha-inkbird-int14/discussions) &nbsp; / &nbsp; [Report a bug](https://github.com/zampix1/ha-inkbird-int14/issues/new?template=bug_report.yml)
 
+Want a simple thermometer dashboard without Cook Control? The [standalone Inkbird YAML example](docs/inkbird_dashboard.md) uses native Home Assistant cards for temperatures, batteries and diagnostics, with instructions for mapping them to your entities.
+
 Using an **INT-12E-BW**? [@Nexus1212's multisensor dashboard](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/int12e_dashboard.md) has a guide, screenshots and example YAML for its ten channels. You can also use the integration's entities in your own cards and automations.
 
 Real-device reports help other owners. Include your exact model, connection, physical probe count and which readings worked. The [validation template](https://github.com/zampix1/ha-inkbird-int14/discussions/new?category=q-a) asks for channel-mapping tests where needed. Remove addresses, IDs, keys, tokens, Wi-Fi names and identifying entity IDs before posting diagnostics; never upload a Tuya `devices.json`. [Private security reports](https://github.com/zampix1/ha-inkbird-int14/blob/main/SECURITY.md).
