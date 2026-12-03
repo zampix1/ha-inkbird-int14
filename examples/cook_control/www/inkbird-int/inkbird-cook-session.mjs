@@ -7,19 +7,23 @@ export const celsiusTemperatureDelta = (value,unit='C') => unit==='F'?value*5/9:
 export const formatTemperature = (value,unit='C') => Number.isFinite(value) ? `${displayTemperature(value,unit).toFixed(1)}\u00b0${unit}` : '\u2014';
 const csvLine = cells => cells.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',');
 const foodPoints = ['temperature','food_1','food_2','food_3','food_4'];
+export const foodPolicies=['first_to_target','food_mean'];
+const foodSelections=[...foodPoints,...foodPolicies];
 const pointIds = [...foodPoints,'ambient'];
 const numeric = v => Number.isFinite(v) ? v : null;
+const count = v => Number.isSafeInteger(v) && v>=0 ? v : null;
 const pointColumn = id => id === 'temperature' ? 'food_core' : id === 'ambient' ? 'chamber' : id;
 // Fixed columns keep one row per physical probe, even if a point first appears on a later page.
 const csvHeader = csvLine(['time_utc','channel','temperature_c','ambient_c','target_c','armed','battery_percent','food_sensor',
-  ...pointIds.flatMap(id=>[pointColumn(id)+'_c',pointColumn(id)+'_epoch_s'])]);
+  ...pointIds.flatMap(id=>[pointColumn(id)+'_c',pointColumn(id)+'_epoch_s']),
+  'food_min_c','food_max_c','food_fresh_count','food_total_count']);
 function* csvRows(samples) {
   for (const sample of samples) for (const [id,c] of Object.entries(sample.channels))
     yield '\r\n' + csvLine([new Date(sample.at*1000).toISOString(),id,c.temperature,c.ambient,c.target,c.armed,c.battery,
-      foodPoints.includes(c.food_sensor)?c.food_sensor:null,...pointIds.flatMap(point=>{
+      foodSelections.includes(c.food_sensor)?c.food_sensor:null,...pointIds.flatMap(point=>{
         const reading=c.sensor_readings?.[point];
         return [numeric(reading?.value),numeric(reading?.epoch)];
-      })]);
+      }),numeric(c.food_stats?.min),numeric(c.food_stats?.max),count(c.food_stats?.fresh_count),count(c.food_stats?.total_count)]);
 }
 export const csv = history => csvHeader + [...csvRows(history.samples)].join('');
 
@@ -100,7 +104,7 @@ export function historyDrafts(summary,samples) {
   if (summary.dishes?.length) return summary.dishes.map(d=>({
     name:d.name||d.cook_name||summary.name,cook_name:d.cook_name||summary.name,device_id:summary.device_id,channel:d.channel,armed:false,
     ...(Number.isFinite(d.target)?{target:d.target}:{}),...(d.band?{band:{...d.band}}:{}),
-    ...(foodPoints.includes(d.food_sensor)?{food_sensor:d.food_sensor}:{}),...(d.chamber_band?{chamber_band:{...d.chamber_band}}:{})
+    ...(foodSelections.includes(d.food_sensor)?{food_sensor:d.food_sensor}:{}),...(d.chamber_band?{chamber_band:{...d.chamber_band}}:{})
   }));
   // Old archives did not record dish outcomes. Only prefill a probe and
   // target when an armed sample actually identifies that probe.
@@ -108,7 +112,7 @@ export function historyDrafts(summary,samples) {
   for (const sample of samples) for (const [channel,c] of Object.entries(sample.channels))
     if (c.armed) found.set(channel,{name:summary.layout?.find(l=>l.id===channel)?.name||summary.name,
       cook_name:summary.name,device_id:summary.device_id,channel,armed:false,...(Number.isFinite(c.target)?{target:c.target}:{}),
-      ...(foodPoints.includes(c.food_sensor)?{food_sensor:c.food_sensor}:{})});
+      ...(foodSelections.includes(c.food_sensor)?{food_sensor:c.food_sensor}:{})});
   return found.size ? [...found.values()] : [{name:summary.name,device_id:summary.device_id,armed:false}];
 }
 export async function loadHistory(call, sessionId) {
@@ -145,17 +149,70 @@ function sampleSeries(history,read) {
 }
 
 export function pointLabel(id,t) {
+  if(id==='first_to_target')return t('Hottest food point','Punto più caldo');
+  if(id==='food_mean')return t('Mean of four food points','Media dei quattro punti');
   if(id==='ambient')return t('External head (chamber)','Testa esterna (camera)');
   if(!foodPoints.includes(id))return '';
   return t('Food core','Cuore')+(id==='temperature'?'':' '+id.slice(-1));
 }
 
+export function foodOperand(policy,read) {
+  const rows=foodPoints.slice(1).map(read), fresh=rows.filter(v=>v?.fresh && Number.isFinite(v.value));
+  const values=fresh.map(v=>v.value), n=values.length;
+  const stats={min:n?Math.min(...values):null,max:n?Math.max(...values):null,fresh_count:n,total_count:4};
+  const ready=policy==='first_to_target'?n>0:policy==='food_mean' && n===4;
+  return {stats,fresh:ready,outside:!ready && rows.some(v=>v?.outside),value:!ready?null:policy==='food_mean'?values.reduce((a,b)=>a+b,0)/4:stats.max,
+    epoch:!ready?null:policy==='food_mean'?Math.min(...fresh.map(v=>v.epoch)):Math.max(...fresh.filter(v=>v.value===stats.max).map(v=>v.epoch))};
+}
+export function foodValue(v,unit) {
+  if(!Number.isFinite(v))return '\u2014';
+  return displayTemperature(v,unit).toFixed(2).replace(/(\.\d)0$/,'$1')+'°'+unit;
+}
+export function foodCoverage(stats,unit,t) {
+  if(!stats || stats.total_count!==4 || !Number.isInteger(stats.fresh_count) || stats.fresh_count<0 || stats.fresh_count>4)return '';
+  return (stats.fresh_count && Number.isFinite(stats.min) && Number.isFinite(stats.max)?
+    'Min / Max: '+foodValue(stats.min,unit)+' – '+foodValue(stats.max,unit)+' · ':'')+
+    stats.fresh_count+'/4 '+t('fresh points','punti aggiornati');
+}
+
+// Archive review uses what was saved, never the active wizard's point selection or defaults.
+export function archiveFoodLabel(id,t) {
+  if(id==='first_to_target')return t('First point to target (hottest reading)','Primo punto a raggiungere l’obiettivo (lettura più alta)');
+  if(id==='food_mean')return t('Mean of four food points','Media dei quattro punti al cuore');
+  return foodPoints.includes(id)?pointLabel(id,t):'';
+}
+export function archiveFoodStats(stats,unit,t) {
+  if(!stats)return '';
+  const parts=[];
+  if(Number.isFinite(stats.min))parts.push('Min: '+foodValue(stats.min,unit));
+  if(Number.isFinite(stats.max))parts.push('Max: '+foodValue(stats.max,unit));
+  const fresh=count(stats.fresh_count), total=count(stats.total_count);
+  if(fresh!==null)parts.push((total===null?fresh:fresh+'/'+total)+' '+t('fresh points','punti aggiornati'));
+  else if(total!==null)parts.push(t('Total points','Punti totali')+': '+total);
+  return parts.join(' · ');
+}
+
 // Engine.sample retains raw values and point epochs. Only plot a point that was fresh at sample time.
 export function recordedPoint(channel,id,at) {
+  if(foodPolicies.includes(id)) {
+    if(channel?.food_sensor!==id)return null;
+    if(channel.sensor_readings)return foodOperand(id,key=>{
+      const value=recordedPoint(channel,key,at);
+      return {value,epoch:channel.sensor_readings[key]?.epoch,fresh:value!==null && value>=-10 && value<=100};
+    }).value;
+    const stats=channel.food_stats, age=at-channel.epoch;
+    return stats?.total_count===4 && Number.isInteger(stats.fresh_count) && stats.fresh_count>0 && stats.fresh_count<=4 &&
+      (id!=='food_mean' || stats.fresh_count===4) && Number.isFinite(channel.epoch) && age>=-60 && age<=120?numeric(channel.temperature):null;
+  }
   if(!channel||!pointIds.includes(id))return null;
-  if(!channel.sensor_readings)return id==='temperature'||id==='ambient'?numeric(channel[id]):null;
+  if(!channel.sensor_readings){
+    if(id==='ambient')return numeric(channel.ambient);
+    // A flat archive value without a selection predates point IDs. A recorded
+    // policy result is never a tip reading, including in mixed-version archives.
+    return id===(channel.food_sensor??'temperature')?numeric(channel.temperature):null;
+  }
   const p=channel.sensor_readings[id],age=at-p?.epoch;
-  return Number.isFinite(p?.epoch)&&age>=-60&&age<=120?numeric(p.value):null;
+  return channel.sensor_freshness_sources?.[id]!=='outside_sensor_range' && Number.isFinite(p?.epoch)&&age>=-60&&age<=120?numeric(p.value):null;
 }
 
 export function historyTracks(history){
@@ -172,7 +229,8 @@ export function historyTracks(history){
       for(const id of pointIds)if(Object.hasOwn(c.sensor_readings,id))add(channel,id);
     }else{
       // Older flat temperatures do not identify any numbered sensing point.
-      for(const id of ['temperature','ambient'])if(Number.isFinite(c[id]))add(channel,id);
+      if(Number.isFinite(c.temperature) && foodPoints.includes(c.food_sensor??'temperature'))add(channel,c.food_sensor??'temperature');
+      if(Number.isFinite(c.ambient))add(channel,'ambient');
     }
   }
   return [...channels.keys()].sort((a,b)=>a-b).flatMap(channel=>pointIds.filter(id=>channels.get(channel).has(id)).map(id=>{

@@ -37,6 +37,8 @@ BASE = {
     "README.md": "cook-control/README.md",
     "README.it.md": "cook-control/README.it.md",
     "VALIDATION.md": "cook-control/VALIDATION.md",
+    "PROBE_LIMITS.md": "cook-control/PROBE_LIMITS.md",
+    "PROBE_LIMITS_VARIANTS.md": "cook-control/PROBE_LIMITS_VARIANTS.md",
     "THIRD_PARTY_NOTICES.md": "cook-control/THIRD_PARTY_NOTICES.md",
     "LICENSE.remb0": "cook-control/LICENSE.remb0",
     "LICENSE.boris": "cook-control/LICENSE.boris",

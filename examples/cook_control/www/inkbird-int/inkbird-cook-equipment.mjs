@@ -70,7 +70,9 @@ export function physicalRows(hass,device,t){
     ];
     for(const point of points.filter(s=>s.group==='food')){
       const index=/^food_([1-9]\d*)$/.exec(point.id)?.[1];
-      add(groups,point.entity,index?'Food core '+index:'Food temperature',index?'Cuore '+index:'Temperatura al cuore');
+      const wired=device.model==='iht2pb' && ['2','3'].includes(String(row.id));
+      if(wired)add(groups,point.entity,'Probe temperature','Temperatura sonda');
+      else add(groups,point.entity,index?'Food core '+index:'Food temperature',index?'Cuore '+index:'Temperatura al cuore');
     }
     for(const point of points.filter(s=>s.group==='ambient')){
       add(groups,point.entity,'Chamber (probe head)','Camera (testa della sonda)');

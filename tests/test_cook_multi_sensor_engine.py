@@ -161,9 +161,9 @@ def test_sample_all_points_without_mixing_stall_rate_or_graphs_after_selection()
         assert p["channels"]["1"]["sensor_readings"]["food_1"]["value"] == 42
 
 
-def test_default_pinned_to_descriptor_and_named_sensor_never_uses_flat_or_another_sensor():
+def test_legacy_named_sensor_stays_pinned_and_never_uses_flat_or_another_sensor():
     e = engine("food_2", "food_1", "ambient")
-    dish(e, early_delta_c=5)
+    dish(e, food_sensor="food_2", early_delta_c=5)
     assert cfg(e)["food_sensor"] == "food_2"
     e.discover([descriptor("food_1", "food_2", "ambient")])
     assert cfg(e)["food_sensor"] == "food_2"
@@ -239,8 +239,14 @@ def test_legacy_flat_and_band_only_continue_to_work_and_no_implicit_migration():
     assert not cfg(e).get("chamber_band")
     with pytest.raises(ValueError):
         patch(e, 1001, chamber_band=RANGE)  # No declared ambient entity.
+    with pytest.raises(ValueError, match="chamber sensor"):
+        patch(e, 1002, band=RANGE)
+    flat["layout"][0]["ambient_entity"] = "sensor.registered_head"
+    e.discover([flat])
     patch(e, 1002, band=RANGE)
-    assert kinds(e.tick({"multi": {"1": {"epoch": 1002, "temperature": 49, "ambient": 150}}}, 1002)[0]) == ["band_high"]
+    flat_reading = {"epoch": 1002, "temperature": 49, "ambient": 150}
+    assert not e.tick({"multi": {"1": flat_reading}}, 1002)[0]  # Food epoch does not timestamp the head.
+    assert kinds(e.tick({"multi": {"1": {**flat_reading, "ambient_epoch": 1002}}}, 1002)[0]) == ["band_high"]
     grouped = engine("ambient", "food_4")
     dish(grouped, band=RANGE, target=0)
     assert kinds(tick(grouped, 1000, food_4=200, ambient=75)) == ["band_low"]

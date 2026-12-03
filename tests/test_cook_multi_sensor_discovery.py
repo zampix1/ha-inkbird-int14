@@ -215,8 +215,8 @@ def test_guard_uses_both_selected_points_and_allows_rename_offline(multi):
 
 def test_standalone_band_validates_its_actual_source(multi):
     _, m = multi
-    with pytest.raises(ValueError, match="fresh.*food_1"):
-        command(m, "start_dish", {"band": {**BAND, "source": "temperature"}, "food_sensor": "food_1"})
+    with pytest.raises(ValueError, match="compatible chamber sensor"):
+        command(m, "start_dish", {"band": {**BAND, "source": "temperature"}, "food_sensor": "food_2"})
     command(m, "start_dish", {"band": BAND, "armed": True})
     assert m.engine.data["devices"]["therm"]["channels"]["1"]["band"]["source"] == "ambient"
 

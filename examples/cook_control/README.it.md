@@ -37,6 +37,8 @@ calibrazione o connessione può invece influire sulle letture usate da HA.
 
 Se sulla 1.4.0 vedi ancora **Sorgente lettura**, è normale. Se hai già installato la nuova interfaccia, ricarica la pagina (Ctrl+F5 da computer) e riapri la scheda. Ricaricare la pagina non aggiorna la versione installata.
 
+Nel grafico aggiornato della versione in sviluppo, apri **Andamento temperatura** sotto la pietanza. Il cuore e la testa esposta hanno lo stesso asse del tempo, ma scale di temperatura indipendenti. Le linee di riferimento mostrano l’obiettivo attuale e l’eventuale preavviso HA; la fascia nel grafico della testa indica l’intervallo forno impostato. Una sonda per il solo forno mostra solo il grafico del forno. Un vuoto nella curva indica che manca una lettura, non che la temperatura è scesa a zero.
+
 ## Pietanza e camera sulla stessa sonda
 
 **Con la Station INT-14-BW:** inserisci la punta nella pietanza oltre la tacca incisa e lascia la testa esposta. La punta misura il cuore (da −10 a 100 °C); solo la testa misura l’aria (da 0 a 300 °C). Puoi impostare 54 °C al cuore e un avviso forno tra 105 e 115 °C sulla stessa sonda. Anche per sorvegliare il solo forno, non lasciare la sonda wireless intera sulla griglia. [Manuale INKBIRD INT-14-BW, uso della sonda](https://www.inkbird.com/cdn/shop/files/INT-14-BW_English_manual_V5.0.pdf#page=14).

@@ -1,10 +1,11 @@
-// node test_cooking_ui.mjs [--browser] [--screenshots=directory]
+// node test_cooking_ui.mjs [--browser] [--screenshots=directory] [--screenshot-only=name,name]
 // Browser tests use an installed Playwright and intercept every request in memory.
 import assert from 'node:assert/strict';
 import {readFile,mkdir} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {probeFigure,probeColor} from './www/inkbird-int/inkbird-cook-visuals.mjs';
+import {csv,historyDrafts,historyTracks,recordedPoint} from './www/inkbird-int/inkbird-cook-session.mjs';
 globalThis.HTMLElement=class {};
 const registry=new Map();
 globalThis.customElements={get:n=>registry.get(n),define:(n,c)=>registry.set(n,c)};
@@ -47,7 +48,7 @@ assert.doesNotMatch(row(0,2),/data-cook-action="(?:rest|snooze|dismiss)"/);
 assert.match(row(1,1),/Tolto dal calore/);assert.doesNotMatch(row(1,1),/data-cook-action="snooze"/);
 const c=p.data.devices[0].channels[2];
 for(const patch of [{ambient:null},{ambient_epoch:null},{ambient_epoch:now-150},{ambient_epoch:now+100}]) {
-  const prior={...c};Object.assign(c,patch);assert.match(row(0,2),/Nessuna lettura recente/);assert.doesNotMatch(row(0,2),/Avviso sopra limite/);Object.assign(c,prior);
+  const prior={...c};Object.assign(c,patch);assert.match(row(0,2),/In attesa di lettura/);assert.doesNotMatch(row(0,2),/Avviso sopra limite/);Object.assign(c,prior);
 }
 p.data.devices[1].channels[1].rest=now+300;
 assert.match(row(1,1),/Riposo fino alle/);assert.match(row(1,1),/data-cook-action="dismiss"/);
@@ -67,6 +68,160 @@ globalThis.sessionStorage={getItem:k=>storage.get(k)??null,removeItem:k=>storage
 assert.match(p.renderCook(),/Grigliata/);assert.equal(storage.size,0);
 p.cookingDraft=null;assert.match(p.renderCook(),/Pietanze in corso/);
 console.log('PASS cooking snapshots: all dishes, free/offline probes, events, stale ambient, scoped controls, IT/EN, history and one-shot preset drafts.');
+
+const trendSection='details[data-section^="trend:"]';
+const track=(card,kind)=>card.locator(trendSection).locator('figure[data-trend="'+kind+'"]');
+const readingPath='svg.spark path[data-line="reading"]';
+
+function picanhaFixture() {
+  // Uneven sample intervals distinguish a shared time axis from evenly spaced array indices.
+  const offsets=[-850,-790,-750,-690,-645,-595,-540,-490,-440,-375,-325,-275,-225,-160,-105,-50,-5];
+  const heart=[26,28,30.5,33,35,37,39,41,43,44.5,46,47,48,49,50,51,51.5];
+  const oven=[105,110,115,122,126,122,119,114,109,106,108,112,117,122,120,117,115];
+  const sample=(dt,core,head)=>{
+    const at=now+dt;
+    return {at,channels:{1:{temperature:core,ambient:head,sensor_readings:{temperature:{value:core,epoch:at},ambient:{value:head,epoch:at}}}}};
+  };
+  const recent=[sample(-1800,90,220),...offsets.map((dt,i)=>sample(dt,heart[i],oven[i]))];
+  const c=dish('Picanha',{...recent.at(-1).channels[1],started:now-900,target:54.5,early_delta_c:3,
+    chamber_band:{source:'ambient',low:105,high:125,delay:2,margin:1}});
+  const d=device('picanha','INT-14-BW',{1:c});
+  d.recent=recent;d.layout[0].temperature_sensors=[
+    {id:'temperature',group:'food',entity:'sensor.food'},{id:'ambient',group:'ambient',entity:'sensor.oven'}];
+  return {devices:[d],presets:[],history:[],capabilities:{ha_early_alert:true,grouped_probe_sensors:true}};
+}
+
+function trendSnapshots() {
+  const fixture=picanhaFixture(), d=fixture.devices[0], c=d.channels[1];
+  const panel=Object.assign(Object.create(Panel.prototype),{data:fixture,language:'Italiano',_hass:{states}});
+  const render=()=>panel.renderChannel(d,d.layout[0]);
+  const guides=html=>[...html.matchAll(/data-guide="([^"]+)"/g)].map(m=>m[1]).sort();
+  assert.deepEqual(guides(render()),['early','high','low','target']);
+  c.early_delta_c=0;assert.deepEqual(guides(render()),['high','low','target']);
+  c.early_delta_c=3;c.armed=false;assert.deepEqual(guides(render()),['high','low','target']);
+  c.armed=true;d.recent=d.recent.slice(0,1); // The only sample predates this dish.
+  const empty=render();
+  assert.equal((empty.match(/Nessun campione recente/g)||[]).length,2);
+  assert.deepEqual(guides(empty),['early','high','low','target']);
+  c.band={...c.chamber_band,low:null};const ovenOnly=render();
+  assert.match(ovenOnly,/data-trend="oven"/);assert.doesNotMatch(ovenOnly,/data-trend="food"|data-band\b/);
+  assert.deepEqual(guides(ovenOnly),['high']);
+  c.band=null;d.model='iht2pb'; // A spurious ambient field/descriptor cannot invent a head.
+  assert.match(render(),/data-trend="food"/);assert.doesNotMatch(render(),/data-trend="oven"/);
+  console.log('PASS active dish trend snapshots: early alert on/off, pre-dish exclusion, empty limits, oven-only and IHT isolation.');
+}
+trendSnapshots();
+
+async function activeTrendTests(page,{row,snap}) {
+  const previous=page.viewportSize(), fixture=picanhaFixture(), card=row('picanha','1');
+  const food=track(card,'food'), oven=track(card,'oven');
+  async function show(f,unit='C',language='Italiano') {
+    await page.evaluate(({f,unit,language})=>{
+      const p=window.panel;p.data=f;p.language=language;p._hass.states['input_select.inkbird_unit'].state=unit;p.render(true);
+    },{f,unit,language});
+    const details=card.locator(trendSection);
+    if(!await details.evaluate(el=>el.open))await details.locator('summary').click();
+  }
+  const near=(a,b,tol,msg)=>assert.ok(Math.abs(a-b)<=tol,msg+' ('+a+' vs '+b+')');
+  const geometry=lane=>lane.evaluate(figure=>{
+    const svg=figure.querySelector('svg.spark'), path=svg.querySelector('path[data-line="reading"]');
+    const point=distance=>{
+      const p=path.getPointAtLength(distance).matrixTransform(path.getScreenCTM());return {x:p.x,y:p.y};
+    };
+    const rect=el=>{const {left,right,top,bottom,width,height}=el.getBoundingClientRect();return {left,right,top,bottom,width,height};};
+    const guides=Object.fromEntries([...svg.querySelectorAll('line[data-guide]')].map(el=>[el.dataset.guide,rect(el)]));
+    const overflow=[];
+    for(const text of figure.querySelectorAll('figcaption,.trend-axis,.trend-times,.trend-legend')){
+      const nodes=document.createTreeWalker(text,NodeFilter.SHOW_TEXT);
+      for(let node=nodes.nextNode();node;node=nodes.nextNode()){
+        if(!node.textContent.trim())continue;
+        const range=document.createRange();range.selectNodeContents(node);
+        for(const box of range.getClientRects())if(box.left<rect(figure).left-1 || box.right>rect(figure).right+1)overflow.push(node.textContent);
+      }
+    }
+    const band=svg.querySelector('[data-band]');
+    return {start:point(0),end:point(path.getTotalLength()),plot:rect(svg),figure:rect(figure),guides,
+      band:band && rect(band),stroke:getComputedStyle(path).stroke,times:figure.querySelector('.trend-times').innerText,overflow};
+  });
+  try {
+    await show(fixture);
+    assert.equal(await card.locator(trendSection+' figure').count(),2);
+    assert.match(await food.locator('.trend-legend').innerText(),/Obiettivo attuale\s+54,5\s*°C[\s\S]*Preavviso HA\s+51,5\s*°C/);
+    assert.match(await oven.locator('.trend-legend').innerText(),/Minimo forno\s+105\s*°C[\s\S]*Massimo forno\s+125\s*°C/);
+    const widths=[];
+    for(const width of [1180,390,320]) {
+      await page.setViewportSize({width,height:width===1180?850:844});
+      const f=await geometry(food), o=await geometry(oven);
+      for(const lane of [f,o]){
+        assert.deepEqual(lane.overflow,[],width+'px figure labels');
+        assert.ok(lane.figure.left>=0 && lane.figure.right<=width+1 && lane.plot.width>100 && lane.plot.height>0,width+'px visible plot');
+        assert.ok(lane.start.x<lane.end.x && lane.start.y!==lane.end.y && lane.stroke!=='none','Painted, non-flat reading');
+        for(const g of Object.values(lane.guides))assert.ok(g.height<1 && g.width>0 && g.top>=lane.plot.top && g.bottom<=lane.plot.bottom,'Visible horizontal guide');
+      }
+      assert.deepEqual(Object.keys(f.guides).sort(),['early','target']);assert.equal(f.band,null);
+      assert.deepEqual(Object.keys(o.guides).sort(),['high','low']);assert.ok(o.band);
+      assert.equal(f.times,o.times,'Both plots label the same time range');
+      near(f.start.x,o.start.x,1,'Plot starts align');near(f.end.x,o.end.x,1,'Plot ends align');
+      // The final core reading equals the early threshold; the oven starts at its lower limit.
+      near(f.guides.early.top,f.end.y,1,'51.5 C early guide');
+      near(f.guides.target.top,f.end.y+3*(f.end.y-f.start.y)/(51.5-26),1,'54.5 C target');
+      near(o.guides.low.top,o.start.y,1,'105 C oven minimum');
+      near(o.guides.high.top,o.start.y+2*(o.end.y-o.start.y),1,'125 C oven maximum');
+      near(o.band.top,o.guides.high.top,1,'Band top');near(o.band.bottom,o.guides.low.top,1,'Band bottom');
+      assert.ok(o.band.height>0 && f.figure.bottom<=o.figure.top+1,'Separate non-overlapping tracks');
+      widths.push(f.plot.width);
+      if(width!==320)await snap('picanha-'+(width===1180?'desktop':'mobile'),card);
+    }
+    assert.ok(widths[0]>widths[1] && widths[1]>widths[2],'Plot resizes with the viewport');
+    await show(fixture,'F','English');
+    assert.match(await food.locator('.trend-legend').innerText(),/Current target\s+130\.1\s*°F[\s\S]*Early alert\s+124\.7\s*°F/);
+    assert.match(await oven.locator('.trend-legend').innerText(),/Oven minimum\s+221\s*°F[\s\S]*Oven maximum\s+257\s*°F/);
+    const full=picanhaFixture(), samples=full.devices[0].recent.slice(1);
+    for(const [id,affected,other] of [['temperature',food,oven],['ambient',oven,food]]) {
+      const variant=structuredClone(full),rows=variant.devices[0].recent.slice(1);
+      // Stale leading sample, missing middle point and absent tail. Flat aliases still exist.
+      rows[0].channels[1].sensor_readings[id].epoch-=300;
+      delete rows[6].channels[1].sensor_readings[id];
+      rows.at(-1).channels[1].sensor_readings[id].value=null;
+      await show(variant);
+      const stable=await other.locator(readingPath).getAttribute('d');
+      assert.equal(stable.match(/M/g)?.length,1,'Unaffected lane is continuous');
+      assert.equal((await affected.locator(readingPath).getAttribute('d')).match(/M/g)?.length,2,'Missing middle point breaks only its lane');
+      const a=await geometry(affected), b=await geometry(other);
+      const expectedX=at=>b.start.x+(b.end.x-b.start.x)*(at-samples[0].at)/(samples.at(-1).at-samples[0].at);
+      near(a.start.x,expectedX(samples[1].at),1,'Missing first sample does not shift the time domain');
+      near(a.end.x,expectedX(samples.at(-2).at),1,'Missing last sample does not stretch the time domain');
+      for(const r of rows)delete r.channels[1].sensor_readings[id];
+      await show(variant);
+      assert.equal((await affected.locator(readingPath).getAttribute('d')).trim(),'');
+      assert.match(await affected.innerText(),/Nessun campione recente/);
+      assert.equal(await other.locator(readingPath).getAttribute('d'),stable,'No fallback or suppression when the other series disappears');
+    }
+    full.devices[0].recent.splice(5,5);await show(full);
+    for(const lane of [food,oven]){
+      assert.equal((await lane.locator(readingPath).getAttribute('d')).match(/M/g)?.length,2,'A multi-minute sampling outage breaks the line');
+    }
+    full.devices[0].recent=[];await show(full,'F','English');
+    for(const lane of [food,oven]){
+      assert.match(await lane.innerText(),/No recent samples/);
+      assert.equal((await lane.locator(readingPath).getAttribute('d')).trim(),'');
+      assert.equal(await lane.locator('svg [data-guide]').count(),2);
+      assert.match(await lane.locator('.trend-legend').innerText(),lane===food?/130\.1\s*°F/:/257\s*°F/);
+    }
+    full.devices[0].channels[1].chamber_band=null;await show(full);
+    assert.match(await oven.innerText(),/Nessun campione recente/);
+    assert.equal(await oven.locator('[data-guide], [data-band]').count(),0);
+    assert.equal(await oven.locator(readingPath).count(),1,'An empty, unbounded oven track still has an inline SVG and a reading path');
+    assert.equal((await oven.locator(readingPath).getAttribute('d')).trim(),'');
+    assert.deepEqual(await page.evaluate(()=>[window.requests,window.services]),[[],[]]);
+    console.log('PASS cooking trend in Edge-compatible browser: paired charts, guide/band geometry, aligned irregular times, independent gaps and empty lanes, IT/C and EN/F, 1180/390/320 px.');
+  } finally {
+    await page.setViewportSize(previous);
+    await page.evaluate(initial=>{
+      const p=window.panel;p.data=initial;p.language='Italiano';p._hass.states['input_select.inkbird_unit'].state='C';p.render(true);
+    },data);
+  }
+}
 
 async function probeGeometry(page) {
   const expected=data.devices.flatMap(d=>d.layout.map(l=>{
@@ -218,7 +373,7 @@ async function browserTests() {
     const snap=async(name,region,viewport)=>{
       const x=process.argv.find(a=>a.startsWith('--screenshots='));
       const only=process.argv.find(a=>a.startsWith('--screenshot-only='))?.slice('--screenshot-only='.length);
-      if(!x || (only && only!==name)) return;
+      if(!x || (only && !only.split(',').includes(name))) return;
       const dir=resolve(x.slice('--screenshots='.length));await mkdir(dir,{recursive:true});
       const path=join(dir,name+'.png');
       const previous=page.viewportSize();
@@ -235,6 +390,7 @@ async function browserTests() {
         }).map(el=>el.textContent || el.outerHTML);
       }); assert.deepEqual(bad,[],'Visible controls fit their viewport');
     }
+    await activeTrendTests(page,{row,snap});
     const probeIssues=[];
     let desktopSize;
     for(const width of [1180,390,320]) {
@@ -259,7 +415,8 @@ async function browserTests() {
     const rib=row('station','1'),cam=row('station','2'),steak=row('portable','1');
     assert.equal(await rib.locator('.delivery').isVisible(),false);
     await rib.locator('[data-section^="delivery:"] summary').click();assert.equal(await rib.locator('.delivery').isVisible(),true);
-    await cam.locator('[data-section^="trend:"] summary').click();assert.equal(await cam.locator('.spark').isVisible(),true);
+    await cam.locator(trendSection+' summary').click();assert.equal(await track(cam,'oven').locator('svg.spark').isVisible(),true);
+    assert.equal(await track(cam,'food').count(),0);
     assert.equal(await action('rest',cam).count(),0);
     await action('snooze',rib).click();assert.deepEqual((await latest()).payload,{device_id:'station',channel:'1',expected_session:'session-station',expected_generation:3});
     assert.equal((await latest()).action,'snooze');
@@ -622,20 +779,22 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
   for(const [device,count] of [['station',4],['portable',3],['multi',4]])for(let n=1;n<=count;n++){
     const host=assigned(device,String(n));
     assert.equal(await host.locator('.cook-probe svg').count(),1,device+' physical probe '+n);
-    const foodPoints=host.locator('[data-sensor-group="food"]');
-    assert.match(await foodPoints.innerText(),/Cuore/);
-    assert.equal(await foodPoints.locator('[data-sensor-id]').count(),device==='multi'?4:1);
-    assert.equal(await host.locator('[data-sensor-group="ambient"]').count(),device==='portable'?0:1);
+    assert.match(await host.locator('[data-reading=food]').innerText(),/Temperatura della pietanza/);
+    assert.equal(await host.locator('[data-reading=oven]').count(),device==='portable'?0:1);
+    const detail=host.locator('details[data-section^="food-points:"]');
+    assert.equal(await detail.locator('[data-sensor-id]').count(),device==='multi'?4:0);
+    if(device==='multi')assert.equal(await detail.evaluate(el=>el.open),false);
     if(device==='portable')assert.match(await host.locator('svg.probe-figure').getAttribute('aria-label'),n===1?/built-in tip/:/external probe/);
   }
-  assert.match(await free('station','4').locator('[data-sensor-id=temperature]').innerText(),/51\.0°C.*Non recente/);
-  assert.match(await free('station','4').locator('[data-sensor-id=ambient]').innerText(),/Offline/);
-  assert.match(await row('multi','1').locator('.dish-stats').innerText(),/Cuore 2\s+52\.0°C/);
+  assert.match(await free('station','4').locator('[data-reading=food]').innerText(),/51\.0°C.*Non recente/);
+  assert.match(await free('station','4').locator('[data-reading=oven]').innerText(),/Offline/);
+  assert.match(await row('multi','1').locator('[data-reading=food]').innerText(),/52\.0°C/);
+  await free('multi','3').locator('details summary').click();
   assert.match(await free('multi','3').locator('[data-sensor-id=food_3]').innerText(),/53\.0°C.*Non recente/);
   assert.match(await free('multi','3').locator('[data-sensor-id=food_4]').innerText(),/Offline/);
-  assert.match(await free('multi','3').locator('[data-sensor-group=ambient]').innerText(),/Testa esterna \(camera\)[\s\S]*110\.0°C.*Aggiornata/);
+  assert.match(await free('multi','3').locator('[data-reading=oven]').innerText(),/Forno\/BBQ[\s\S]*110\.0°C.*Aggiornata/);
   await page.evaluate(()=>{window.panel.language='English';window.panel.render(true);});
-  assert.match(await row('multi','1').innerText(),/External head \(chamber\)/);
+  assert.match(await row('multi','1').locator('[data-reading=oven]').innerText(),/Oven\/BBQ/);
   assert.match(await free('multi','3').locator('[data-sensor-id=food_3]').innerText(),/Stale/);
   await start('portable','2','54');assert.equal(await chamber.count(),0);assert.equal(await food.count(),0);
   assert.doesNotMatch(await fld('role').innerText(),/core and chamber/i);
@@ -662,20 +821,23 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
 
   for(const [unit,target,center,tolerance,review] of [['C','54','110','5','105.0°C – 115.0°C'],['F','129.2','230','9','221.0°F – 239.0°F']]){
     await reset(unit);await start('multi','3',target);assert.equal(await fld('prealarm').count(),0);
-    assert.deepEqual(await fld('role').locator('option').allTextContents(),['Pietanza (cuore e camera)','Solo camera / affumicatura']);
+    assert.deepEqual(await fld('role').locator('option').allTextContents(),['Pietanza','Solo forno/BBQ']);
     assert.equal(await food.inputValue(),'food_1');
+    assert.equal(await food.isVisible(),false);await page.locator('[data-section=food-point] summary').click();
     assert.deepEqual(await food.locator('option').evaluateAll(nodes=>nodes.map(n=>n.value)),['food_1','food_2','food_3','food_4']);
     for(const id of ['food_3','food_4']){
       await food.selectOption(id);await next();assert.match(await page.getByRole('alert').innerText(),/non ha letture recenti/);
     }
-    await food.selectOption('food_2');await chamber.check();assert.equal(await fld('chamber_target').inputValue(),'');
+    await food.selectOption('food_2');await chamber.check();assert.equal(await fld('chamber_mode').inputValue(),'range');
+    assert.equal(await fld('chamber_low').inputValue(),'');assert.equal(await fld('chamber_high').inputValue(),'');
+    await fld('chamber_mode').selectOption('target');assert.equal(await fld('chamber_target').inputValue(),'');
     assert.equal(await fld('chamber_delay').isVisible(),false);assert.equal(await fld('chamber_margin').isVisible(),false);
     assert.equal(await fld('chamber_tolerance').inputValue(),'');await next();assert.match(await page.getByRole('alert').innerText(),/tolleranza/);
     await fld('chamber_target').fill(center);await fld('chamber_tolerance').fill(tolerance);await next();
     const summary=await page.locator('.cook-review').innerText();
     assert.match(summary,/Cuore 2/);assert.match(summary,/Testa esterna \(camera\)/);
     assert.ok(summary.includes(review));assert.ok(summary.includes(center+'.0°'+unit+' ± '+tolerance+' °'+unit));
-    if(unit==='C')await snap('cook-heart-chamber',page.locator('.cook-form'),{width:840,height:720});
+    if(unit==='C')await snap('cook-heart-chamber-point',page.locator('.cook-form'),{width:840,height:720});
     assert.deepEqual(await requests(),[]);await noHardware();
     await page.evaluate(()=>window.panel.data.devices[2].channels[3].sensor_readings.ambient.epoch=0);
     await submit();assert.match(await page.getByRole('alert').innerText(),/camera non ha letture recenti/);assert.deepEqual(await requests(),[]);
@@ -687,7 +849,7 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
     await edit('multi','3');assert.equal(await food.inputValue(),'food_2');assert.equal(await fld('chamber_mode').inputValue(),'target');
     assert.equal(await fld('chamber_target').inputValue(),center);assert.equal(await fld('chamber_tolerance').inputValue(),tolerance);
     await submit();assert.equal((await requests()).length,1,'Hydration must not send a configure');
-    await edit('multi','3');await food.selectOption('food_1');await submit();
+    await edit('multi','3');await page.locator('[data-section=food-point] summary').click();await food.selectOption('food_1');await submit();
     assert.deepEqual((await latest()).payload.settings,{food_sensor:'food_1'},'Sensor-only edit preserves chamber settings');
     await edit('multi','3');await fld('chamber_mode').selectOption('range');
     await fld('chamber_low').fill('120');await fld('chamber_high').fill('120');await submit();
@@ -697,7 +859,7 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
     await edit('multi','3');assert.equal(await fld('chamber_mode').inputValue(),'range');await chamber.uncheck();await submit();
     assert.deepEqual((await latest()).payload.settings,{chamber_band:null});await noHardware();
   }
-  await reset();await start('station','3','54');await chamber.check();
+  await reset();await start('station','3','54');await chamber.check();await fld('chamber_mode').selectOption('target');
   await fld('chamber_target').fill('110');await fld('chamber_tolerance').fill('1');await next();await submit();
   assert.deepEqual((await latest()).payload.settings.chamber_band,{...rule,tolerance:1,low:109,high:111,margin:0.5});
   await edit('station','3');await fld('chamber_mode').selectOption('range');
@@ -707,7 +869,7 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
   await edit('station','3');await page.locator('[data-section=chamber-options] summary').click();await fld('chamber_margin').fill('0.01');await submit();
   assert.deepEqual((await latest()).payload.settings,{chamber_band:{...narrow,margin:0.01}});
   await reset();await start('multi','3','54');await fld('role').selectOption('band');
-  assert.equal(await chamber.count(),0);await fld('source').selectOption('ambient');await fld('high').fill('112');
+  assert.equal(await chamber.count(),0);assert.equal(await fld('source').count(),0);await fld('high').fill('112');
   await next();assert.match(await page.locator('.cook-review').innerText(),/Testa esterna \(camera\)/);await submit();
   const standalone=(await latest()).payload.settings;
   assert.deepEqual(standalone.band,{source:'ambient',low:null,high:112,delay:2,margin:1});assert.equal('chamber_band' in standalone,false);
@@ -719,6 +881,9 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
     await noHardware();
   }
   await historySensorReuseTests(page,{reset,action,fld,row,requests,latest,rule});
+  await ovenSafetyTests(page,{reset,start,edit,action,fld,row,requests,latest});
+  await compactReadingTests(page,{reset,start,edit,action,fld,row,requests,latest,free});
+  await multiPolicyTests(page,{reset,start,edit,action,fld,row,requests,latest,free,snap});
   console.log('PASS grouped probes: IHT tip and wired channels, four paired INT14 probes, individual point freshness, simultaneous food/chamber rules, C/F round trips and legacy writes.');
 }
 async function historySensorReuseTests(page,{reset,action,fld,row,requests,latest,rule}) {
@@ -768,6 +933,7 @@ async function historySensorReuseTests(page,{reset,action,fld,row,requests,lates
   for(const id of ['food_3','food_4',null]) {
     await reset();await reuse({food_sensor:id,chamber_band:rule});
     assert.equal(await food.inputValue(),'','Never silently use the first core point');
+    assert.equal(await food.isVisible(),true,'A required replacement is not hidden in advanced options');
     assert.equal(await chamber.isChecked(),false);await next();assert.match(await page.getByRole('alert').innerText(),/Scegli un punto/);
     await food.selectOption('food_1');await next();assert.match(await page.getByRole('alert').innerText(),/senza di essi/);
     await fld('skipHistoryChamber').check();await next();assert.match(await review.innerText(),/Cuore 1/);
@@ -783,6 +949,18 @@ async function historySensorReuseTests(page,{reset,action,fld,row,requests,lates
   await reuse({food_sensor:'food_2',chamber_band:rule});assert.equal(await food.inputValue(),'food_2');
   assert.equal(await chamber.count(),0);assert.equal(await fld('skipHistoryChamber').isChecked(),false);
   await next();assert.match(await page.getByRole('alert').innerText(),/senza di essi/);await cancel();await noWrites();
+  await reset();await reuse({food_sensor:'food_2',chamber_band:{source:'ambient',low:80,high:100}});
+  await next();assert.match(await review.innerText(),/80.0°C – 100.0°C/);await cancel();await noWrites();
+  await reset();await reuse({food_sensor:'food_2',chamber_band:{...rule,target:180}});
+  assert.equal(await food.inputValue(),'food_2');assert.equal(await chamber.isChecked(),false);
+  await next();assert.match(await page.getByRole('alert').innerText(),/senza di essi/);await cancel();await noWrites();
+  await reset('C',false);await reuse({food_sensor:'food_2',chamber_band:rule});
+  assert.equal(await food.count(),0);assert.equal(await chamber.count(),0);
+  await action('use-food').click();await fld('skipHistoryChamber').check();await next();
+  assert.match(await review.innerText(),/Spenti/);await cancel();await noWrites();
+  await reset();await page.evaluate(()=>{window.panel.data.devices=[];});
+  await reuse({food_sensor:'food_2',chamber_band:rule});assert.equal(await fld('assignment').inputValue(),'');
+  await next();assert.match(await page.getByRole('alert').innerText(),/sonda libera/);await cancel();await noWrites();
 
   await reset();await page.evaluate(()=>{
     const p=window.panel,d=p.data.devices[2],now=Math.floor(Date.now()/1000);
@@ -790,11 +968,288 @@ async function historySensorReuseTests(page,{reset,action,fld,row,requests,lates
       food_1:{value:95,epoch:now+dt},food_2:{value:45+i,epoch:now+dt-(i===1?300:0)}}}}}));
     p.render(true);
   });
-  const graph=row('multi','1').locator('[data-section^="trend:"] svg.spark');
+  const graph=track(row('multi','1'),'food').locator('svg.spark');
   assert.match(await graph.getAttribute('aria-label'),/Cuore 2/);
-  const path=await graph.locator('path').last().getAttribute('d');
+  const path=await graph.locator('path[data-line="reading"]').getAttribute('d');
   assert.deepEqual(path.match(/[ML]/g),['M','M','L'],'A stale archived food point must break the live trend, not use a sibling or flat temperature');
   console.log('PASS history reuse: real archive button through review, unarmed/no writes, exact chamber modes, explicit incompatible selections, point-aware trend gaps.');
+}
+async function ovenSafetyTests(page,{reset,start,edit,action,fld,row,requests,latest}) {
+  const next=()=>action('next').click(),submit=()=>action('submit').click(), mode=fld('role'), review=page.locator('.cook-review');
+  const tipCue='Punta nella pietanza oltre la tacca, testa all’esterno.';
+  const noWrites=async()=>{assert.deepEqual(await requests(),[]);assert.deepEqual(await page.evaluate(()=>window.services),[]);};
+  const configure=fn=>page.evaluate(fn);
+  const assign=(device,id)=>fld('assignment').selectOption(JSON.stringify([device,id]));
+  const checkNoChooser=async()=>{assert.equal(await fld('source').count(),0);assert.doesNotMatch(await page.locator('.cook-form').innerText(),/Sonda dedicata|Dedicated probe|Reading source|Sorgente lettura/i);};
+  const band={source:'temperature',low:80,high:110,margin:1,delay:2};
+
+  for(const [lang,purpose,foodTarget,ovenAlert] of [
+    ['Italiano','Cosa vuoi monitorare?','Obiettivo al cuore','Avvisami se il forno/BBQ esce dall’intervallo'],
+    ['English','What are you monitoring?','Food core target','Alert me if the oven/BBQ goes outside the range'],
+  ]){
+    await reset();await page.evaluate(lang=>{window.panel.language=lang;window.panel.render(true);},lang);
+    await start('station','3','54');assert.equal(await mode.evaluate(el=>el.labels[0].firstChild.textContent),purpose);
+    assert.equal(await page.getByLabel(foodTarget+' (°C)',{exact:true}).isVisible(),true);
+    await page.getByLabel(ovenAlert,{exact:true}).check();assert.equal(await fld('chamber_mode').inputValue(),'range');
+    await checkNoChooser();assert.equal(await fld('food_sensor').count(),0);assert.equal(await page.getByText(tipCue,{exact:true}).count(),0);
+    await mode.selectOption('band');assert.equal(await fld('chamber_enabled').count(),0);
+    const cue=lang==='Italiano'?tipCue:'Insert the tip into the food past the mark; keep the head outside.';
+    assert.equal(await page.getByText(cue,{exact:true}).isVisible(),true);await checkNoChooser();
+    await action('cancel').click();await noWrites();
+  }
+
+  // The preset's stored source is not a hardware assignment, on either entry path.
+  for(const [path,id,stored,expected] of [['picker','3','temperature','ambient'],['library','2','ambient','temperature'],['picker','3','ambient','temperature']]){
+    await reset();
+    const device=expected==='ambient'?'station':'portable';
+    await page.evaluate(({band,stored,id,device,path})=>{
+      const p=window.panel,preset={id:'my-oven',name:'Forno personale',profile:'chamber',target:0,band:{...band,source:stored}};
+      p.data.presets.push(preset);
+      if(path==='library')p.openDraft({name:preset.name,preset_id:preset.id,band:{...preset.band},device_id:device,channel:id});
+    },{band,stored,id,device,path});
+    if(path==='picker'){await action('new').click();await fld('preset').selectOption('my-oven');}
+    await next();if(path==='picker')await assign(device,id);
+    await checkNoChooser();assert.equal(await fld('food_sensor').count(),0);assert.equal(await action('use-oven').count(),0);
+    assert.equal(await page.getByText(tipCue,{exact:true}).count(),Number(device==='station'));
+    await next();assert.match(await review.innerText(),device==='station'?/Testa esterna/:/Sonda esterna \(forno\/BBQ\)/);
+    await noWrites();await submit();
+    assert.deepEqual((await latest()).payload.settings.band,{...band,source:expected});
+    assert.equal(await configure(()=>window.panel.data.presets.find(p=>p.id==='my-oven').band.source),stored);
+  }
+
+  // With or without capabilities, stale/missing heads and the IHT tip are never fallback sensors.
+  for(const capable of [true,false]){
+    await reset('C',capable);
+    await configure(()=>{
+      const p=window.panel,d=p.data.devices[0],r=d.layout[2],iht=p.data.devices[1];
+      r.temperature_sensors=r.temperature_sensors.filter(s=>s.id!=='ambient'); // stale ambient_entity alias still exists
+      iht.layout[0].ambient_entity='sensor.stray';
+      iht.layout[0].temperature_sensors.push({id:'ambient',group:'ambient',entity:'sensor.stray'});
+      p.openDraft({name:'Forno',preset_id:'smoke',profile:'chamber',device_id:'station',channel:'3',band:{source:'temperature',high:90,low:70,delay:2,margin:1}});
+    });
+    await next();assert.equal(await fld('assignment').inputValue(),'');assert.match(await page.locator('.cook-form').innerText(),/Sonde disponibili:.*Portatile \/ Esterna 1/);
+    const excluded=await fld('assignment').locator('option').evaluateAll(nodes=>nodes.map(o=>({value:o.value,disabled:o.disabled,text:o.textContent})));
+    assert.equal(excluded.find(o=>o.value==='["station","3"]')?.disabled,true,JSON.stringify({capable,excluded}));
+    await next();assert.equal(await review.count(),0);await noWrites();await action('cancel').click();
+    await edit('portable','1');assert.equal(await mode.count(),0);assert.equal(await fld('chamber_enabled').count(),0);
+    await action('cancel').click();await edit('station','2');
+    await configure(()=>{const c=window.panel.data.devices[0].channels[2];c.sensor_readings.ambient.epoch=0;c.ambient_epoch=0;});
+    await submit();assert.match(await page.getByRole('alert').innerText(),/letture recenti/);await noWrites();
+  }
+  await reset();
+  await configure(()=>{
+    const p=window.panel,c=p.data.devices[0].channels[2];c.band.source='temperature';p.render(true);
+  });
+  assert.match(await row('station','2').innerText(),/non è un sensore forno/);
+  await edit('station','2');await submit();assert.match(await page.getByRole('alert').innerText(),/lettura forno salvata/);await noWrites();
+  await action('use-oven').click();await noWrites();await submit();assert.equal((await latest()).payload.settings.band.source,'ambient');
+  await reset();await configure(()=>{
+    window.panel.openDraft({fromHistory:true,name:'Vecchio forno',device_id:'station',channel:'3',band:{source:'temperature',low:80,high:100,delay:2,margin:1}});
+  });
+  await next();await next();assert.equal(await review.count(),0);await noWrites();
+  await action('use-oven').click();await next();assert.match(await review.innerText(),/Spenti/);await noWrites();
+
+  for(const [unit,foodMax,headMin,headMax,extMin] of [['C',100,0,300,-50],['F',212,32,572,-58]]){
+    await reset(unit);await start('station','3',String(foodMax+0.00001));await next();
+    assert.match(await page.getByRole('alert').innerText(),/Obiettivo|Cuore/);await noWrites();
+    await fld('target').fill(String(foodMax));await fld('chamber_enabled').check();
+    await fld('chamber_low').fill(String(headMin-0.1));await fld('chamber_high').fill(String(headMax));await next();
+    assert.match(await page.getByRole('alert').innerText(),/Testa esterna/);
+    await fld('chamber_low').fill(String(headMin));await fld('chamber_high').fill(String(headMax+0.1));await next();assert.equal(await review.count(),0);
+    await fld('chamber_high').fill(String(headMax));await next();await noWrites();await action('back').click();
+    await mode.selectOption('band');await fld('low').fill(String(headMin));await fld('high').fill(String(headMax+0.1));await next();
+    assert.match(await page.getByRole('alert').innerText(),/Testa esterna/);await fld('high').fill(String(headMax));
+    await next();await noWrites();await submit();assert.deepEqual((await latest()).payload.settings.band,{source:'ambient',low:0,high:300,delay:2,margin:1});
+    await reset(unit);await start('portable','2','54');await mode.selectOption('band');
+    await fld('low').fill(String(extMin-0.1));await fld('high').fill(String(headMax));await next();assert.match(await page.getByRole('alert').innerText(),/Sonda esterna/);
+    await fld('low').fill(String(extMin));await next();await submit();assert.deepEqual((await latest()).payload.settings.band,{source:'temperature',low:-50,high:300,delay:2,margin:1});
+  }
+  for(const model of ['int14s_bw','int12e_bw']){
+    await reset();await page.evaluate(model=>{window.panel.data.devices[2].model=model;window.panel.render(true);},model);
+    await start('multi','3','120');await next();assert.match(await page.getByRole('alert').innerText(),/100.0°C/);
+    await mode.selectOption('band');await fld('high').fill('320');await next();assert.match(await page.getByRole('alert').innerText(),/300.0°C/);
+    await noWrites();await action('cancel').click();
+  }
+  await reset();await configure(()=>{window.panel.data.devices[2].model='int14p_bw';window.panel.render(true);});
+  await start('multi','3','120');await fld('chamber_enabled').check();
+  await fld('chamber_low').fill('-10');await fld('chamber_high').fill('320');await next();await noWrites();
+  assert.ok((await review.innerText()).includes('320.0°C'),'INT14_BW limits must not be applied to another wireless model');
+  await action('cancel').click();
+  console.log('PASS cook-facing oven flow: automatic source, IHT external-only, eligible suggestions, explicit legacy recovery, insertion cue, C/F rated limits and model isolation.');
+}
+async function compactReadingTests(page,{reset,start,edit,action,fld,row,requests,latest,free}) {
+  const next=()=>action('next').click(),cancel=()=>action('cancel').click(),submit=()=>action('submit').click();
+  const noWrites=async()=>{assert.deepEqual(await requests(),[]);assert.deepEqual(await page.evaluate(()=>window.services),[]);};
+  const previous=page.viewportSize();await page.setViewportSize({width:320,height:780});
+  try {
+    await reset();await page.evaluate(()=>{
+      const p=window.panel,d=p.data.devices[0],l=d.layout[0],c=d.channels[1];
+      d.model='int11i_b';l.temperature_sensors=l.temperature_sensors.filter(s=>s.id==='temperature');
+      c.sensor_readings.temperature.value=26;p.render(true);
+    });
+    const single=row('station','1');
+    assert.equal((await single.innerText()).split('26.0°C').length-1,1);
+    assert.match(await single.locator('[data-reading=food]').innerText(),/26.0°C\s+Aggiornata/);
+    assert.equal(await single.locator('[data-reading=oven], [data-section^="food-points:"]').count(),0);
+    await single.locator(trendSection+' summary').click();assert.equal(await track(single,'food').locator('svg.spark').isVisible(),true);
+    assert.equal(await track(single,'oven').count(),0);
+    await edit('station','1');assert.equal(await fld('role').count(),0);assert.equal(await fld('target').getAttribute('max'),'100');
+    await cancel();await noWrites();
+    for(const [lang,neutral] of [['Italiano','Monitora l’intervallo di temperatura del forno/BBQ'],['English','Monitor the oven/BBQ temperature range']]){
+      await reset();await page.evaluate(lang=>{
+        const p=window.panel,d=p.data.devices[2],c=d.channels[1];
+        p.language=lang;d.model='int12e_bw';c.armed=false;c.food_sensor='food_3';c.sensor_readings.food_3.epoch=Date.now()/1000;p.render(true);
+      },lang);
+      await edit('multi','1');assert.equal(await fld('food_sensor').inputValue(),'food_3');assert.equal(await fld('food_sensor').isVisible(),false);
+      assert.doesNotMatch(await page.locator('.cook-form').innerText(),/Food alert sensor|Sensore avvisi al cuore/);
+      await page.getByLabel(neutral,{exact:true}).check();assert.equal(await fld('armed').isChecked(),false);
+      await fld('chamber_low').fill('105');await fld('chamber_high').fill('115');await noWrites();await submit();
+      assert.deepEqual((await latest()).payload.settings,{chamber_band:{source:'ambient',low:105,high:115,delay:2,margin:1}});
+      assert.equal(await page.evaluate(()=>window.panel.data.devices[2].channels[1].food_sensor),'food_3');
+      await start('multi','3','54');assert.equal(await fld('food_sensor').isVisible(),false);
+      await fld('armed').uncheck();await page.getByLabel(neutral,{exact:true}).check();await fld('chamber_low').fill('105');await fld('chamber_high').fill('115');
+      await next();assert.match(await page.locator('.cook-review').innerText(),/54.0°C[\s\S]*(Spenti|Off)[\s\S]*105.0°C – 115.0°C/);
+      await submit();const s=(await latest()).payload.settings;assert.equal(s.armed,false);assert.equal(s.target,54);
+      assert.equal('food_sensor' in s,false);assert.equal('early_delta_c' in s,false);assert.equal(s.chamber_band.high,115);
+      assert.deepEqual(await page.evaluate(()=>window.services),[]);
+    }
+
+    // Both nulls come from the engine. Only the point carrying the range reason is out of range.
+    for(const [lang,outside] of [['Italiano','Fuori campo'],['English','Outside sensor range']]){
+      await reset();await page.evaluate(lang=>{
+        const p=window.panel,c=p.data.devices[0].channels[3];p.language=lang;
+        c.sensor_readings={temperature:{value:null,epoch:null},ambient:{value:null,epoch:null}};
+        c.sensor_freshness_sources={temperature:'outside_sensor_range'};p.render(true);
+      },lang);
+      const f=free('station','3');
+      assert.ok((await f.locator('[data-reading=food]').innerText()).includes(outside));
+      assert.doesNotMatch(await f.locator('[data-reading=food]').innerText(),/Offline/);assert.match(await f.locator('[data-reading=oven]').innerText(),/Offline/);
+    }
+    // Published limits take precedence, including on an otherwise unrated model.
+    await reset('F');await page.evaluate(()=>{
+      const p=window.panel,d=p.data.devices[2],c=d.channels[3];d.model='int14p_bw';
+      Object.assign(c,{food_limits_c:[-4,82],chamber_limits_c:[10,145],chamber_source:'ambient'});p.render(true);
+    });
+    await start('multi','3','180');assert.equal(await fld('target').getAttribute('max'),'179.6');await next();
+    assert.match(await page.getByRole('alert').innerText(),/179.6°F/);await fld('target').fill('170');
+    await fld('chamber_enabled').check();assert.equal(await fld('chamber_low').getAttribute('min'),'50');
+    await fld('chamber_low').fill('50');await fld('chamber_high').fill('294');await next();assert.match(await page.getByRole('alert').innerText(),/293.0°F/);
+    await fld('chamber_high').fill('293');await next();await noWrites();
+    await page.evaluate(()=>{window.panel.data.devices[2].channels[3].chamber_source=null;});await submit();assert.equal(await page.getByRole('alert').isVisible(),true);
+    await noWrites();await cancel();
+    for(const model of ['int14_bw_wh','ing14','int14p_bw','int12i_bw']){
+      await reset();await page.evaluate(model=>{window.panel.data.devices[0].model=model;window.panel.render(true);},model);
+      await start('station','3','120');await fld('chamber_enabled').check();
+      await fld('chamber_low').fill('-10');await fld('chamber_high').fill('320');await next();assert.equal(await page.locator('.cook-review').isVisible(),true);
+      await cancel();await noWrites();
+    }
+    for(const capable of [true,false]){
+      await reset('C',capable);await page.evaluate(()=>{
+        const p=window.panel,d=p.data.devices[0];d.model='int12_bw';
+        d.channels[2].chamber_source='ambient'; // Bad legacy alias cannot create a head on the mini probe.
+        p.render(true);
+      });
+      await edit('station','1');assert.equal(await fld('target').getAttribute('max'),'100');
+      await fld('role').selectOption('band');assert.equal(await fld('high').getAttribute('max'),'300');
+      assert.equal(await page.getByText('Punta nella pietanza oltre la tacca, testa all’esterno.',{exact:true}).isVisible(),true);
+      await cancel();assert.match(await row('station','2').innerText(),/non è un sensore forno/);
+      await edit('station','2');assert.equal(await action('use-oven').count(),0);await submit();assert.equal(await page.getByRole('alert').isVisible(),true);
+      await fld('role').selectOption('core');assert.equal(await fld('role').count(),0);assert.equal(await fld('target').getAttribute('max'),'100');await cancel();await noWrites();
+    }
+    await reset();await page.evaluate(()=>{
+      const p=window.panel,d=p.data.devices[1];
+      for(const [i,n] of [1,2,3].entries())d.channels[n].sensor_readings.temperature.value=[-50,300,300.1][i];
+      p.render(true);
+    });
+    assert.match(await row('portable','1').locator('[data-reading=food]').innerText(),/-50.0°C\s+Aggiornata/);
+    assert.match(await free('portable','2').locator('[data-reading=food]').innerText(),/300.0°C.*Aggiornata/);
+    assert.match(await free('portable','3').locator('[data-reading=food]').innerText(),/Fuori campo/);
+    await edit('portable','1');assert.equal(await fld('role').count(),0);assert.equal(await fld('target').getAttribute('max'),'300');
+    await fld('target').fill('301');await submit();assert.match(await page.getByRole('alert').innerText(),/300.0°C/);await cancel();await noWrites();
+    await start('portable','2','54');await fld('role').selectOption('band');await fld('high').fill('-50');await next();await submit();
+    assert.deepEqual((await latest()).payload.settings.band,{source:'temperature',low:null,high:-50,delay:2,margin:1});
+    const oven=row('portable','2');assert.equal(await oven.locator('[data-reading=food]').count(),0);
+    assert.match(await oven.locator('[data-reading=oven]').innerText(),/Forno\/BBQ\s+300.0°C/);
+  } finally {await page.setViewportSize(previous);}
+  console.log('PASS mobile compact readings, one food target with passive oven monitoring, point preservation, engine limits/freshness, all IHT channels and asymmetric INT-12-BW.');
+}
+async function multiPolicyTests(page,{reset,start,edit,action,fld,row,requests,latest,free,snap}){
+  const first='first_to_target',mean='food_mean',policy=fld('food_policy'), review=page.locator('.cook-review');
+  const submit=()=>action('submit').click(),next=()=>action('next').click(),cancel=()=>action('cancel').click();
+  const noWrites=async()=>{assert.deepEqual(await requests(),[]);assert.deepEqual(await page.evaluate(()=>window.services),[]);};
+  const setup=async(unit='C',lang='Italiano',model='int14s_bw')=>{
+    await reset(unit);await page.evaluate(({lang,model})=>{
+      const p=window.panel,d=p.data.devices[2],c=d.channels[3],now=Date.now()/1000;
+      p.data.capabilities.multi_food_policies=true;d.model=model;p.language=lang;
+      [54,53,50,48].forEach((value,i)=>c.sensor_readings['food_'+(i+1)]={value,epoch:now-5-i});
+      c.sensor_readings.ambient.value=210;c.temperature=98;p.render(true); // Neither may enter the policy.
+    },{lang,model});
+  };
+  for(const [unit,lang,model,target,id,working,bounds] of [
+    ['C','Italiano','int14s_bw','54',first,'54.0°C','48.0°C – 54.0°C'],
+    ['C','Italiano','int12e_bw','54',mean,'51.25°C','48.0°C – 54.0°C'],
+    ['F','English','int14s_bw','129.2',mean,'124.25°F','118.4°F – 129.2°F']
+  ]){
+    await setup(unit,lang,model);
+    const f=free('multi','3').locator('[data-reading=food]');assert.ok((await f.innerText()).includes(bounds));
+    await start('multi','3',target);assert.equal(await policy.inputValue(),first);assert.equal(await fld('food_sensor').count(),0);
+    assert.equal(await policy.evaluate(el=>el.labels[0].firstChild.textContent),lang==='Italiano'?'Quando avvisarmi':'Notify me');
+    assert.deepEqual(await policy.locator('option').allTextContents(),lang==='Italiano'?
+      ['Al primo punto che raggiunge l’obiettivo','Quando la media raggiunge l’obiettivo']:
+      ['When the first point reaches the target','When the mean reaches the target']);
+    await policy.selectOption(id);const preview=await page.locator('[data-food-policy-reading]').innerText();
+    assert.ok(preview.includes(working));assert.ok(preview.includes(bounds));assert.match(preview,/4\/4/);
+    await fld('chamber_enabled').check();await fld('chamber_mode').selectOption('target');
+    await fld('chamber_target').fill(unit==='C'?'110':'230');await fld('chamber_tolerance').fill(unit==='C'?'5':'9');
+    await next();assert.match(await review.innerText(),/Quando avvisarmi|Notify me/);await noWrites();
+    if(id===first)await snap('cook-heart-chamber',page.locator('.cook-form'),{width:840,height:720});
+    await submit();const s=(await latest()).payload.settings;assert.equal(s.target,54);assert.equal(s.food_sensor,id);assert.equal(s.chamber_band.low,105);assert.equal(s.chamber_band.high,115);
+    const card=row('multi','3'),food=card.locator('[data-reading=food]');
+    assert.ok((await food.innerText()).includes(working));assert.ok((await food.locator('[data-food-coverage]').innerText()).includes(bounds));
+    assert.equal(await card.locator('[data-sensor-id=food_3]').isVisible(),false);assert.equal(await card.locator('[data-reading=oven]').count(),1);
+    await edit('multi','3');assert.equal(await policy.inputValue(),id);await submit();assert.equal((await requests()).length,1);
+    await page.evaluate(()=>{const p=window.panel,c=p.data.devices[2].channels[3];c.sensor_readings.food_1.epoch-=300;c.chamber_state='high';p.render(true);});
+    assert.match(await food.innerText(),/3\/4/);assert.match(await card.innerText(),/Avviso sopra limite|High alert/);
+    if(id===mean){assert.match(await food.innerText(),/insufficienti|Insufficient/);assert.equal((await food.innerText()).includes(working),false);}
+    else assert.match(await food.innerText(),/53.0°C/);
+    await edit('multi','3');await fld('chamber_tolerance').fill(unit==='C'?'6':'10.8');await submit();
+    assert.deepEqual(Object.keys((await latest()).payload.settings),['chamber_band'],'A stale food point does not prevent editing the running oven lane');
+  }
+  await setup();await start('multi','3','54');await policy.selectOption(mean);await next();await noWrites();
+  await page.evaluate(()=>{const d=window.panel.data.devices[2];d.layout[2].temperature_sensors=d.layout[2].temperature_sensors.filter(s=>s.id!=='food_4');});
+  await submit();assert.match(await page.getByRole('alert').innerText(),/quattro punti/);await noWrites();
+  await action('back').click();await fld('armed').uncheck();await next();await submit();
+  assert.equal((await latest()).payload.settings.armed,false);assert.equal((await latest()).payload.settings.food_sensor,mean);
+  await edit('multi','3');await fld('armed').check();await submit();assert.match(await page.getByRole('alert').innerText(),/quattro punti/);
+  assert.equal((await requests()).length,1);await policy.selectOption(first);await submit();assert.deepEqual((await latest()).payload.settings,{armed:true,food_sensor:first});
+  await setup();await edit('multi','1');assert.equal(await policy.inputValue(),'food_2');await submit();await noWrites();
+  await edit('multi','1');await policy.selectOption(first);await submit();assert.deepEqual((await latest()).payload.settings,{food_sensor:first});
+  await setup();
+  for(const id of [mean,'food_1']){
+    await page.evaluate(id=>{
+      const p=window.panel;p.openDraft({fromHistory:true,name:'Cena',device_id:'multi',channel:'3',target:54,food_sensor:id});
+    },id);await next();assert.equal(await policy.inputValue(),id);assert.equal(await fld('armed').isChecked(),false);
+    await next();await noWrites();await cancel();
+  }
+  const readings=Object.fromEntries([54,53,50,48].map((value,i)=>['food_'+(i+1),{value,epoch:now-5}]));
+  const c={food_sensor:mean,sensor_readings:{...readings,ambient:{value:230,epoch:now}},temperature:98};
+  const archive={samples:[{at:now,channels:{1:c}}],summary:{name:'Cena',device_id:'multi',dishes:[{name:'Bistecca',channel:'1',food_sensor:mean,target:54}]}};
+  assert.equal(historyDrafts(archive.summary,archive.samples)[0].food_sensor,mean);
+  assert.equal(historyTracks(archive).some(t=>t.id===mean),false,'The archive keeps raw sensing points distinct from the HA operand');
+  assert.equal(recordedPoint(c,mean,now),51.25);assert.match(csv(archive),/"food_mean"/);
+  assert.equal(recordedPoint({...c,food_sensor:first},first,now),54);
+  assert.equal(recordedPoint({...c,sensor_readings:{...c.sensor_readings,food_3:{value:80,epoch:now-500}}},mean,now),null);
+  assert.equal(recordedPoint({food_sensor:mean,temperature:98,epoch:now},mean,now),null,'No raw map or policy stats: never graph a flat alias as an average');
+  const stats={min:48,max:54,total_count:4,fresh_count:4};
+  assert.equal(recordedPoint({food_sensor:mean,temperature:51.25,epoch:now,food_stats:stats},mean,now),51.25);
+  const notice=await page.evaluate(({mean,stats})=>window.panel.eventText({kind:'alert',notice:{kind:'target',temperature:51.25,food_sensor:mean,food_stats:stats}}),{mean,stats});
+  assert.match(notice,/Media dei quattro punti.*51.25°C.*48.0°C.*54.0°C.*4\/4/);
+  // An intentional oven profile keeps manually entered precision, even for a very narrow range.
+  await reset();await start('station','3','54');await fld('role').selectOption('band');
+  await fld('low').fill('109.1234567');await fld('high').fill('109.2234567');await next();await submit();
+  const narrow=(await latest()).payload.settings.band;assert.equal(narrow.low,109.1234567);assert.equal(narrow.high,109.2234567);
+  assert.equal(narrow.margin,(narrow.high-narrow.low)/4);
+  console.log('PASS multipoint policies: one target, peak vs full mean, C/F min/max and coverage, no partial mean or cross-lane fallback, archived operands and legacy points.');
 }
 if(process.argv.includes('--browser')) await browserTests();
 

@@ -183,12 +183,14 @@ def test_band_legacy_and_delta_edit_do_not_rearm_final_alert_or_rest():
             del c["early_delta_c"]
     e = Engine(legacy)
     assert all(c["early_delta_c"] == 0 for d in e.snapshot({}, 1000)["devices"] for c in d["channels"].values())
-    e.discover([device("station", "int14_bw"), device("handheld")])
+    station = device("station", "int14_bw")
+    station["layout"][0]["ambient_entity"] = "sensor.registered_head"
+    e.discover([station, device("handheld")])
     snap = e.snapshot({}, 1000)
     assert snap["capabilities"]["ha_early_alert"] is True
     assert snap["capabilities"]["ha_early_alert_custom"] is True
     assert all(c["early_delta_c"] == 0 for d in snap["devices"] for c in d["channels"].values())
-    band = {"source": "temperature", "low": 50, "high": 90}
+    band = {"source": "ambient", "low": 50, "high": 90}
     with pytest.raises(ValueError, match="food targets"):
         start(e, 20, band=band)
     start(e, 10, rest_auto=True, rest_minutes=5)

@@ -2,6 +2,11 @@
 
 ## Unreleased - Cook Control
 
+- The active dish chart now plots the food and, where available, the oven head
+  on aligned time axes with separate temperature scales. It shows the current
+  target, optional HA early alert and configured oven limits. Missing samples
+  leave gaps instead of connecting unrelated readings.
+
 - INT-14S-BW and INT-12E-BW need one food target, not one per measuring point.
   New cooks notify when the first food point reaches the target by default, or
   when the average of all four current food points reaches it. The target alert

@@ -37,6 +37,8 @@ change on the device page can affect the readings available to HA.
 
 If you still see **Reading source** on 1.4.0, that is expected. If you have already installed the newer frontend, reload the dashboard tab (Ctrl+F5 on desktop) and reopen the form. Reloading does not upgrade the installed version.
 
+In the updated development dashboard, expand **Temperature trend** under the dish. The food and exposed head share a time axis, but each has its own temperature scale. Reference lines show the current food target and optional HA early alert; shading on the head chart marks the configured oven range. An oven-only probe shows only the oven chart. A gap means there is no reading, not that the temperature fell to zero.
+
 ## Food and chamber on one probe
 
 **With an INT-14-BW station:** insert the tip into the food past the engraved line and keep the head exposed. The tip measures food (−10 to 100 °C); only the head measures air (0 to 300 °C). One probe can track a 54 °C food target and a 105–115 °C oven range. Even when monitoring only the oven, do not leave the whole wireless probe on the grate. [INKBIRD INT-14-BW manual, probe placement](https://www.inkbird.com/cdn/shop/files/INT-14-BW_English_manual_V5.0.pdf#page=14).
