@@ -10,7 +10,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 WEB = "www/inkbird-int"
 BACKEND = "custom_components/inkbird_cook_control"
 ENTRY = "inkbird-int-cook-control.js"
@@ -19,6 +19,7 @@ MODULE_PINS = {
     ENTRY: UI_REVISION,
     "inkbird-cook-panel.js": UI_REVISION,
     "inkbird-cooking.mjs": UI_REVISION,
+    "inkbird-cook-compare.mjs": UI_REVISION,
     "inkbird-cook-visuals.mjs": VERSION,
     "inkbird-cook-presets.mjs": VERSION,
     "inkbird-cook-equipment.mjs": VERSION,

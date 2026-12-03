@@ -1,8 +1,8 @@
 # Inkbird Cook Control
 
-[Published 1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
+[Cook Control 1.4.1 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
 
-The installation steps are for the published **1.4.0 ZIP**. The simpler oven setup and **First point / Average** options were tested in a private development build (`1.4.1b1`); they are not in that ZIP.
+The installation steps are for **Cook Control 1.4.1**. The ZIP includes the dashboard and the Cook Control backend, not the INT or IHT drivers.
 
 Cook Control is an optional Home Assistant dashboard and backend for supported
 Inkbird thermometers. Start with working thermometer
@@ -28,7 +28,7 @@ change on the device page can affect the readings available to HA.
 
 **If you installed the 1.4.0 ZIP**, the oven-only form asks for a **Reading source**. **Ambient sensor** means the exposed head of the selected wireless probe. **Dedicated probe** means the primary reading of the probe you already selected; it does not select a second probe. Use that option with an IHT-2PB **external wired** probe placed in the oven. Do not use a wireless food tip to measure oven air.
 
-**In the development build**, open **New cook** or edit a dish. Choose the assigned probe, then answer **What are you monitoring?** when the probe supports both roles:
+**In 1.4.1**, open **New cook** or edit a dish. Choose the assigned probe, then answer **What are you monitoring?** when the probe supports both roles:
 
 | What you want to monitor | What to select |
 | --- | --- |
@@ -37,7 +37,11 @@ change on the device page can affect the readings available to HA.
 
 If you still see **Reading source** on 1.4.0, that is expected. If you have already installed the newer frontend, reload the dashboard tab (Ctrl+F5 on desktop) and reopen the form. Reloading does not upgrade the installed version.
 
-In the updated development dashboard, expand **Temperature trend** under the dish. The food and exposed head share a time axis, but each has its own temperature scale. Reference lines show the current food target and optional HA early alert; shading on the head chart marks the configured oven range. An oven-only probe shows only the oven chart. A gap means there is no reading, not that the temperature fell to zero.
+In the **Cooks (HA)** grid, cards line up by row and stack on narrow screens. **Edit dish**, **Extend deadline** and **Finish dish** affect only that card. **Removed from heat: start rest** starts the dish's rest timer without finishing it. Use **Add dish** under the thermometer name for another dish in the same cook. **Finish all on this thermometer** lists the affected dishes and asks for confirmation; dishes on another station keep cooking.
+
+Each card plots its temperature over time. Expand **Temperature trend** for detail: the food and exposed head share a time axis, but each has its own temperature scale. Reference lines show the current food target and optional HA early alert; shading on the head chart marks the configured oven range. An oven-only probe shows only the oven chart. A gap means there is no reading, not that the temperature fell to zero. In **Active probes · last hour**, switch between food and oven readings and select a dish to see its thresholds. Selecting a trace does not change any alerts.
+
+When a probe also measures the air, **Oven/BBQ** on its dish card is the reading from the exposed head. The card shows the configured limits and whether the temperature is **In range**, **Below minimum** or **Above maximum**. This compares the current reading with the limits; it does not mean an alert has fired. With no range configured, only the reading is shown. Stale readings are not classified.
 
 ## Food and chamber on one probe
 
@@ -149,7 +153,7 @@ to expose the dashboard. Existing HA service/helper permissions still apply.
 ## Install or upgrade
 
 1. Download the **ZIP asset**, not GitHub's source-code archive, from the
-   [Cook Control 1.4.0 release](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.0).
+   [Cook Control 1.4.1 release](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.1).
    Extract it outside the HA configuration directory. It contains the Cook
    backend, YAML package, web modules and dashboard definition, not the drivers.
 2. **Upgrading?** Finish active cooks or plan for the interruption. Make a
@@ -167,7 +171,7 @@ to expose the dashboard. Existing HA service/helper permissions still apply.
    backend and package. Refreshing a browser alone does not load Python changes.
    In the dashboard resources, add one **JavaScript module** with this URL.
    On upgrade, edit the existing Cook Control resource instead of adding another:
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0`.
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1`.
 5. Use the supplied [dashboard.yaml](dashboard.yaml) as the raw configuration
    of a **dedicated Cook Control dashboard** (in the ZIP: `cook-control/dashboard.yaml`).
    Its strategy is `custom:inkbird-cook-control`. Reload the browser or Companion app.

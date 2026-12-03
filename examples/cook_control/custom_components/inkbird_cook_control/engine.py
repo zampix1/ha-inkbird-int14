@@ -1327,7 +1327,7 @@ class Engine:
                             point["food_stats"] = policy_reading(point["sensor_readings"], selected, sample["at"])["food_stats"]
             result.append(row)
         return {
-            "version": "1.4.0",
+            "version": "1.4.1",
             "capabilities": {
                 "ha_early_alert": True,
                 "ha_early_alert_custom": True,

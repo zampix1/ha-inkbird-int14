@@ -27,7 +27,7 @@ try{
   const stage=async(view,lang)=>{
     await page.goto('https://cook.invalid/dashboard/'+view);
     await page.evaluate(async({view,lang})=>{
-      await import('/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0');
+      await import('/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1');
       const state=(value,attributes={})=>({state:value,attributes});
       const states={'input_select.bbq_language':state(lang,{options:['Italiano','English']}),'sensor.inkbird_cook_control':state('active'),
         'media_player.echo_one':state('idle',{friendly_name:'Echo cucina'}),'media_player.echo_two':state('idle',{friendly_name:'Echo sala'}),

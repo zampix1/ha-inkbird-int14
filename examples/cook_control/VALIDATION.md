@@ -1,12 +1,16 @@
 # Cook Control Validation
 
-## Unreleased: probe roles and food target notifications
+## Cook Control 1.4.1
+
+The private grid/oven frontend was loaded on the existing `1.4.1b1` backend without a restart; the served files matched the deployment and before/after checks found no changes to presets, thresholds or alarms. This was not a live installation of the final public ZIP.
+
+The browser suite uses simulated HA to exercise matched card and button heights with four and six dishes, unequal chamber and delivery content, one-column mobile cards, the shared graph and commands scoped to individual dishes or thermometers. It checks the oven range in Italian/°C and English/°F, including readings exactly at the limits, stale readings, and physical probes that cannot report chamber temperature.
 
 ### Private build on a running Home Assistant
 
 On 2026-12-03, after one Core restart, the Cook Control subscription reported `1.4.1b1` and both grouped-probe and multi-point capabilities. All ten dashboard assets served over HTTP matched the candidate. The running backend discovered four INT-14-BW probes with one food point and one ambient head each. On two IHT-2PB units it offered the external wired probes, but not the fold-out tip, as oven sources.
 
-The active session, dish settings, personal presets and history IDs matched the pre-update snapshot. No thermometer command was sent; the physical target values were unavailable before the restart and could not be compared. No live INT-14S-BW or INT-12E-BW, food-target crossing, speaker output or buzzer was tested in this installation. This is not a public release.
+The active session, dish settings, personal presets and history IDs matched the pre-update snapshot. No thermometer command was sent; the physical target values were unavailable before the restart and could not be compared. No live INT-14S-BW or INT-12E-BW, food-target crossing, speaker output or buzzer was tested in this installation.
 
 ### Offline checks
 

@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased - Cook Control
+## Cook Control 1.4.1 - live cooking grid and oven status
+
+- Active dishes now use a responsive grid: four fit in a 2×2 layout and
+  six in a 3×2 layout on a wide screen. Cards in the same row share a
+  height and action baseline. On phones, cards stack at their natural
+  height. Editing, extending deadlines, starting rest and finishing a
+  dish remain scoped to that dish; finishing all is scoped to one thermometer.
+- See **Oven/BBQ** next to the food dial: the exposed head's reading,
+  configured range and whether the reading is below, inside or above that
+  range. A stale reading is not classified. This status is separate from
+  whether Home Assistant actually issued an alert.
+- Each card shows a compact trace with time and temperature axes. The
+  last-hour chart compares the active dishes; switch between food and
+  oven readings and select a trace to show its thresholds.
 
 - The active dish chart now plots the food and, where available, the oven head
   on aligned time axes with separate temperature scales. It shows the current
@@ -15,9 +28,9 @@
   sensor, even for a chamber-only cook or smoking preset. On the IHT-2PB,
   either external wired probe can be assigned to the oven; the fold-out tip cannot.
   The Italian and English guides distinguish these setups and link the manufacturer’s manuals.
-- The guides explain the published 1.4.0 **Reading source** menu as well as the
-  newer **Food / Oven/BBQ only** workflow. The validation log records the private
-  installation separately from simulated multi-point and notification tests.
+- This is a standalone Cook Control release. It does not update the INT or
+  IHT drivers. The validation log distinguishes private live checks from
+  simulated multi-point and notification tests.
 
 ## Cook Control 1.4.0 - food and chamber monitoring, adjustable early alerts
 

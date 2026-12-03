@@ -1,4 +1,4 @@
-import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.4.0';
+import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.4.1';
 
 const profiles = {
   food: ['Food', 'Pietanza'],

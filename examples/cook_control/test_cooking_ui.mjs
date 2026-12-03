@@ -1,4 +1,6 @@
 // node test_cooking_ui.mjs [--browser] [--screenshots=directory] [--screenshot-only=name,name]
+// COOK_GRID_SCREENSHOTS exports overview and desktop viewport PNGs for --grid-only or --browser.
+// --oven-only checks the active oven readout in the real panel without running the grid scenarios.
 // Browser tests use an installed Playwright and intercept every request in memory.
 import assert from 'node:assert/strict';
 import {readFile,mkdir} from 'node:fs/promises';
@@ -111,6 +113,94 @@ function trendSnapshots() {
   console.log('PASS active dish trend snapshots: early alert on/off, pre-dish exclusion, empty limits, oven-only and IHT isolation.');
 }
 trendSnapshots();
+
+async function ovenReadoutTests(page) {
+  await page.clock.setFixedTime(new Date(now*1000));
+  const fixture=picanhaFixture(), band=fixture.devices[0].channels[1].chamber_band;
+  const units=[
+    {unit:'C',language:'Italiano',in:'In fascia',low:'Sotto il minimo',high:'Sopra il massimo',
+      only:'Solo lettura',upper:'Entro il limite',stale:'Non recente',outside:'Fuori campo',alarm:'Avviso sopra limite'},
+    {unit:'F',language:'English',in:'In range',low:'Below minimum',high:'Above maximum',
+      only:'Reading only',upper:'Within limit',stale:'Stale',outside:'Outside sensor range',alarm:'High alert'},
+  ];
+  // The grouped reading is authoritative even when the legacy flat alias is still fresh.
+  const show=async(lang,spec={})=>{
+    const f=structuredClone(fixture), d=f.devices[0], c=d.channels[1], l=d.layout[0];
+    c.sensor_readings={...c.sensor_readings,ambient:{value:spec.value===undefined?115:spec.value,epoch:now-(spec.age??5)}};
+    if('band' in spec)c.chamber_band=spec.band;
+    if(spec.outside)c.sensor_freshness_sources={ambient:'outside_sensor_range'};
+    if(spec.alarm)c.chamber_state='high';
+    if(spec.legacy)f.capabilities.grouped_probe_sensors=false;
+    if(spec.model)d.model=spec.model;
+    if(spec.missingHead)l.temperature_sensors=l.temperature_sensors.filter(s=>s.id!=='ambient');
+    if(spec.noSource)c.chamber_source=null;
+    if(spec.ovenRole)c.band={...band};
+    return page.evaluate(({f,lang})=>{
+      const p=window.panel;p.data=f;p.language=lang.language;p._hass.states['input_select.inkbird_unit'].state=lang.unit;
+      const before=JSON.stringify(p.data);
+      p.render(true);p.render(true);
+      const card=p.shadowRoot.querySelector('article[data-device="picanha"][data-probe="1"]');
+      const count=s=>card.querySelectorAll(s).length;
+      const foodCount=count('[data-reading="food"]'), ovenCount=count('[data-reading="oven"]');
+      const blocks=card.querySelectorAll('.dish-oven[data-reading="oven"]'), oven=blocks[0];
+      const all=s=>oven?[...oven.querySelectorAll(s)]:[];
+      const visible=el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getBoundingClientRect().width>0 &&
+        el.getBoundingClientRect().height>0;
+      const texts=s=>all(s).map(el=>visible(el)?el.innerText.trim():null);
+      const tracks=all('.oven-track'), markers=all('.oven-track i');
+      let marker=null;
+      if(tracks.length===1 && markers.length===1 && visible(tracks[0]) && visible(markers[0])){
+        const t=tracks[0].getBoundingClientRect(), m=markers[0].getBoundingClientRect();
+        marker=(m.left+m.width/2-t.left)/t.width;
+      }
+      return {foodCount,ovenCount,blocks:blocks.length,zone:oven?.dataset.zone,values:texts('.oven-value'),
+        limits:texts('.oven-limits'),status:texts('.oven-status'),alerts:texts('.oven-alert'),
+        trackCount:tracks.length,markerCount:markers.length,marker,unchanged:JSON.stringify(p.data)===before};
+    },{f,lang});
+  };
+  for(const lang of units){
+    const convert=c=>lang.unit==='C'?c:c*9/5+32;
+    const cases=[
+      ['below',{value:104},'low',lang.low],['minimum',{value:105},'in',lang.in],
+      ['middle',{value:115},'in',lang.in],['maximum',{value:125},'in',lang.in],['above',{value:126},'high',lang.high],
+      ['latched',{value:115,alarm:true},'in',lang.in],['no band',{value:115,band:null},'unconfigured',lang.only],
+      ['upper only, equal',{value:125,band:{...band,low:null}},'in',lang.upper],
+      ['upper only, above',{value:126,band:{...band,low:null}},'high',lang.high],
+      ['invalid interval',{value:115,band:{...band,low:125}},'unconfigured',lang.only],
+      ['offline',{value:null},'unavailable','Offline'],['stale',{value:115,age:300},'unavailable',lang.stale],
+      ['rated range',{value:301},'unavailable',lang.outside],['engine range reason',{value:null,outside:true},'unavailable',lang.outside],
+      ['legacy with head',{value:115,legacy:true},'in',lang.in],
+    ];
+    const positions={};
+    for(const [name,spec,zone,status] of cases){
+      const g=await show(lang,spec), msg=lang.language+'/'+lang.unit+' '+name;
+      assert.deepEqual([g.foodCount,g.ovenCount,g.blocks],[1,1,1],msg+' duplicate or missing role');
+      assert.equal(g.zone,zone,msg);assert.deepEqual(g.status,[status],msg);
+      const value=spec.value==null || status===lang.outside?'\u2014':convert(spec.value).toFixed(1)+'\u00b0'+lang.unit;
+      assert.deepEqual(g.values.map(v=>v?.replace(/\s/g,'').replace(',','.')),[value],msg+' current value');
+      const configured=zone!=='unconfigured',upperOnly=spec.band?.low===null;
+      const limits=(upperOnly?'\u2264':'')+(upperOnly?'':convert(105)+'\u2013')+convert(125)+'\u00b0'+lang.unit;
+      assert.deepEqual(g.limits.map(s=>s?.replace(/\s/g,'')),configured?[limits]:[],msg+' limits');
+      const track=zone!=='unavailable' && configured && !upperOnly;
+      assert.deepEqual([g.trackCount,g.markerCount],track?[1,1]:[0,0],msg+' track/marker');
+      if(track){assert.ok(Number.isFinite(g.marker) && g.marker>=0 && g.marker<=1,msg+' invisible or misplaced marker');positions[name]=g.marker;}
+      assert.equal(g.alerts.length,spec.alarm?1:0,msg+' latched alert count');
+      if(spec.alarm)assert.ok(g.alerts[0]?.includes(lang.alarm),msg+' missing separate alert text');
+      assert.ok(g.unchanged,msg+' render mutated panel data');
+    }
+    assert.ok(positions.minimum<positions.middle && positions.middle<positions.maximum,'Marker must follow the reading: '+lang.unit);
+  }
+  for(const [spec,expected] of [
+    [{model:'iht2pb'},[1,0,0]],[{missingHead:true},[1,0,0]],[{noSource:true},[1,0,0]],
+    [{ovenRole:true},[1,1,0]],
+  ]){
+    const g=await show(units[0],spec);
+    assert.deepEqual([g.foodCount,g.ovenCount,g.blocks],expected,'Role/capability: '+JSON.stringify(spec));
+    assert.ok(g.unchanged);
+  }
+  assert.deepEqual(await page.evaluate(()=>[window.requests,window.services]),[[],[]],'Readout issued a command or service call');
+  console.log('PASS active oven readout: IT/C and EN/F, inclusive limits, marker, freshness, head capability and separate latched alarm.');
+}
 
 async function activeTrendTests(page,{row,snap}) {
   const previous=page.viewportSize(), fixture=picanhaFixture(), card=row('picanha','1');
@@ -314,11 +404,293 @@ async function probeGeometry(page) {
   },expected);
 }
 
+const gridTime=Date.parse('2026-12-03T17:42:00Z')/1000;
+function gridFixture(count) {
+  const names=[['Picanha','Costine','Salmone'],['Filetto','Verdure','Arrosto']];
+  const devices=['terrazza','cucina'].map((id,b)=>{
+    const alias=b?'Base cucina':'Base terrazza', active=count/2;
+    const channels=Object.fromEntries([1,2,3,4].map(ch=>[ch,ch<=active
+      ?dish(names[b][ch-1],{started:gridTime-2400,expires:gridTime+18000,target:59+ch+b*4,
+        early_delta_c:3,chamber_band:{source:'ambient',low:100+ch,high:150+ch,delay:2,margin:1}})
+      :free(ch)]));
+    // At screenshot time Costine is 117 C (below 120); Verdure is already 155 C (above 152).
+    if(!b)channels[2].chamber_band.low=120;
+    const d=device(id,alias,channels);
+    Object.assign(d.cook,{name:'Cena '+id,started:gridTime-3000});
+    // Opposite slopes on the two P1s, and opposite slopes again for the oven.
+    d.recent=Array.from({length:31},(_,i)=>{
+      const at=gridTime-5-(30-i)*60;
+      return {at,channels:Object.fromEntries(d.layout.map(({id:ch})=>{
+        const temperature=32+Number(ch)*3+b*13+(b?-1:1)*i/4;
+        const ambient=122+Number(ch)*5+b*8+(b?1:-1)*i/2;
+        return [ch,{temperature,ambient,epoch:at,ambient_epoch:at,
+          sensor_readings:{temperature:{value:temperature,epoch:at},ambient:{value:ambient,epoch:at}}}];
+      }))};
+    });
+    for(const l of d.layout){
+      const sensor='sensor.'+d.id+'_'+l.id;
+      l.temperature_sensors=[{id:'temperature',group:'food',entity:sensor+'_food'},{id:'ambient',group:'ambient',entity:sensor+'_oven'}];
+      l.battery_entity=sensor+'_battery';
+      Object.assign(channels[l.id],d.recent.at(-1).channels[l.id],{generation:10*(b+1)+Number(l.id),battery:97-Number(l.id)*6-b*4});
+    }
+    return d;
+  });
+  return {...structuredClone(data),devices,capabilities:{ha_early_alert:true,grouped_probe_sensors:true}};
+}
+
+async function gridGeometry(page,fixture,width) {
+  const devices=fixture.devices, tiles=page.locator('.cook-list > article[data-device][data-probe]');
+  const boxes=await tiles.evaluateAll(els=>els.map(el=>{
+    const {x,y,right,bottom,width,height}=el.getBoundingClientRect();
+    const controlsBottom=el.querySelector('.dish-ops').getBoundingClientRect().bottom;
+    return {x,y,right,bottom,width,height,controlsBottom};
+  }));
+  const count=devices.reduce((n,d)=>n+Object.values(d.channels).filter(c=>c.started!=null).length,0);
+  assert.equal(boxes.length,count);
+  const cols=width===320?1:count/2, sorted=boxes.sort((a,b)=>a.y-b.y || a.x-b.x);
+  let prev;
+  for(let i=0;i<count;i+=cols){
+    const line=sorted.slice(i,i+cols).sort((a,b)=>a.x-b.x);
+    for(const [j,b] of line.entries()){
+      assert.ok(b.width>0 && b.height>0 && b.x>=-1 && b.right<=width+1,'Grid tile outside viewport');
+      assert.ok(Math.abs(b.y-line[0].y)<1 && (!j || b.x>=line[j-1].right-1),'Overlapping or misaligned grid columns');
+      assert.ok(Math.abs(b.bottom-line[0].bottom)<1,'Cards in the same row must have equal height');
+      assert.ok(Math.abs(b.controlsBottom-line[0].controlsBottom)<1,'Card actions must have the same baseline');
+      if(prev)assert.ok(Math.abs(b.x-prev[j].x)<1 && b.y>=Math.max(...prev.map(p=>p.bottom))-1,'Overlapping or misaligned rows');
+    }
+    prev=line;
+  }
+  const checkButtons=async(ctx,expected,scope)=>{
+    const buttons=await ctx.locator('button[data-cook-action]').evaluateAll(els=>els.map(el=>{
+      const r=el.getBoundingClientRect(), host=el.closest('article,.cohort')?.getBoundingClientRect();
+      return {name:el.dataset.cookAction,ok:!el.disabled && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+        r.width>0 && r.height>0 && r.left>=-1 && r.right<=document.documentElement.clientWidth+1 &&
+        (!host || (r.left>=host.left-1 && r.right<=host.right+1 && r.top>=host.top-1 && r.bottom<=host.bottom+1))};
+    }));
+    for(const name of expected)assert.equal(buttons.filter(b=>b.name===name && b.ok).length,1,scope+' / '+name);
+  };
+  await checkButtons(page.locator('.cook-heading'),['new'],'toolbar');
+  for(const d of devices){
+    const cohort=page.locator('.cohort').filter({has:page.locator('[data-cook-action="finish"][data-device="'+d.id+'"]')});
+    assert.ok((await cohort.innerText()).includes(d.alias),'Base name in toolbar');
+    await checkButtons(cohort,['add','finish'],d.alias);
+    for(const [ch,c] of Object.entries(d.channels).filter(([,c])=>c.started!=null)){
+      const tile=tiles.and(page.locator('[data-device="'+d.id+'"][data-probe="'+ch+'"]'));
+      assert.equal(await tile.locator('h3').innerText(),c.name);
+      assert.ok((await tile.locator('.dish-assignment').innerText()).includes(d.alias));
+      await checkButtons(tile,['edit','extend','rest','finish-dish'],d.alias+' / P'+ch);
+    }
+  }
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth),'Horizontal overflow');
+}
+
+async function gridComparison(page,fixture) {
+  const keys=fixture.devices.flatMap((d,b)=>Object.entries(d.channels).filter(([,c])=>c.started!=null)
+    .map(([ch,c])=>({key:JSON.stringify([d.id,ch]),name:c.name,base:d.alias,sign:b?1:-1})));
+  const probes=page.locator('[data-compare-probe]'), lines=page.locator('[data-compare-line]');
+  const mode=k=>page.locator('[data-compare-mode="'+k+'"]');
+  const paths=()=>lines.evaluateAll(els=>Object.fromEntries(els.map(el=>{
+    const len=el.getTotalLength(), a=el.getPointAtLength(0), b=el.getPointAtLength(len);
+    let opacity=1;
+    for(let n=el;n;n=n.parentElement)opacity*=Number(getComputedStyle(n).opacity);
+    return [el.dataset.compareLine,{dx:b.x-a.x,dy:b.y-a.y,opacity,stroke:getComputedStyle(el).stroke}];
+  })));
+  for(const k of ['food','oven']){
+    await mode(k).click();assert.equal(await mode(k).getAttribute('aria-pressed'),'true');
+    assert.equal(await mode(k==='food'?'oven':'food').getAttribute('aria-pressed'),'false');
+    const baseline=await paths();
+    assert.equal(await lines.count(),keys.length);
+    assert.deepEqual(Object.keys(baseline).sort(),keys.map(x=>x.key).sort(),'Separate curves for both P1s');
+    assert.equal(await probes.count(),keys.length);
+    for(const item of keys){
+      const button=probes.filter({hasText:item.name}), p=baseline[item.key];
+      assert.equal(await button.getAttribute('data-compare-probe'),item.key);
+      assert.ok((await button.innerText()).includes(item.base),'Base missing from legend for '+item.name);
+      assert.ok(p.opacity>0 && p.stroke!=='none' && p.dx>0 && Math.sign(p.dy)===(k==='food'?item.sign:-item.sign),
+        k+' / '+item.key+': wrong or unpainted fixture curve');
+      await button.click();assert.equal(await button.getAttribute('aria-pressed'),'true');
+      assert.equal(await page.locator('[data-compare-probe][aria-pressed="true"]').count(),1);
+      const focused=await paths();
+      for(const other of keys.filter(x=>x!==item))assert.ok(focused[other.key].opacity<focused[item.key].opacity,
+        'Filter must emphasize its own curve: '+item.key+' vs '+other.key);
+      await button.click();assert.equal(await button.getAttribute('aria-pressed'),'false');
+      assert.deepEqual(await paths(),baseline,'Clearing focus must restore every curve');
+    }
+  }
+  await mode('food').click();
+}
+
+async function gridTests(page,{action,fld,row,requests,latest,snap}) {
+  await page.clock.setFixedTime(new Date(gridTime*1000));
+  const desktop={width:1366,height:768};
+  const reset=fixture=>page.evaluate(f=>{
+    const p=window.panel;p.data=f;p.cookingDraft=null;p.error='';p.compareMode='food';p.compareProbe=null;
+    window.requests=[];window.services=[];window.applyCook=true;window.gridMock=true;p.render(true);
+  },fixture);
+  const quiet=async(count=0)=>{
+    assert.equal((await requests()).length,count,'Unexpected cook command');
+    assert.deepEqual(await page.evaluate(()=>window.services),[],'Unexpected physical write');
+  };
+  const unequal=gridFixture(4), station=unequal.devices[0], left=station.channels[1], right=station.channels[2];
+  unequal.devices=[station];
+  station.alias='Station BBQ';
+  Object.assign(left,{name:'Picanha',cook_name:'Picanha Intera',target:54,early_delta_c:5,battery:100,battery_suspect:true,
+    chamber_band:{...left.chamber_band,low:220,high:250},chamber_state:'low',
+    chamber_delivery:[{id:'ha',label:'Home Assistant',state:'accepted'}]});
+  Object.assign(right,{name:'Brisket',cook_name:'Brisket',target:93,early_delta_c:0,chamber_band:null});
+  await reset(unequal);
+  const cards=page.locator('.cook-list>.cook-dish');
+  const bounds=()=>cards.evaluateAll(els=>els.map(el=>{
+    const b=el.getBoundingClientRect(), ops=el.querySelector('.dish-ops').getBoundingClientRect();
+    return {top:b.top,bottom:b.bottom,height:b.height,actionsBottom:ops.bottom};
+  }));
+  const sameRow=async()=>{
+    const [a,b]=await bounds();
+    assert.ok(Math.abs(a.top-b.top)<1 && Math.abs(a.bottom-b.bottom)<1,'Unequal content must align both card edges');
+    assert.ok(Math.abs(a.actionsBottom-b.actionsBottom)<1,'Unequal content must align actions');
+  };
+  await page.setViewportSize({width:1288,height:1009});
+  await sameRow();
+  await snap('cook-grid-aligned',page.locator('.cook-list'));
+  const delivery=cards.first().locator('[data-section^="chamber-delivery:"] summary');
+  await delivery.click();
+  await sameRow();
+  await delivery.click();
+  await page.setViewportSize({width:390,height:844});
+  const [a,b]=await bounds();
+  assert.ok(b.top>=a.bottom && a.height>b.height,'Stacked cards keep the height required by their own content');
+  await quiet();
+  console.log('PASS equal-height row: mixed chamber, delivery and battery status; expanded detail; intrinsic mobile cards.');
+  for(const n of [4,6]){
+    const fixture=gridFixture(n);
+    await reset(fixture);
+    await page.setViewportSize(desktop);
+    const geometry=await page.locator('.cook-home').evaluate(async home=>{
+      window.scrollTo({top:0,left:0,behavior:'instant'});
+      await document.fonts.ready;
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      const bottoms=Array.from(home.querySelectorAll('.cook-list > article'),el=>el.getBoundingClientRect().bottom);
+      return {width:innerWidth,height:innerHeight,last:bottoms.at(-1),lowest:bottoms.length?Math.max(...bottoms):null,
+        compare:home.querySelector('.cook-compare')?.getBoundingClientRect().bottom};
+    });
+    const position=y=>Number.isFinite(y)?y.toFixed(1)+' px (margine '+(geometry.height-y).toFixed(1)+' px)':'assente';
+    console.log('GEOMETRIA '+n+' pietanze, viewport '+geometry.width+'x'+geometry.height+
+      ': ultima scheda.bottom='+position(geometry.last)+'; scheda piu bassa.bottom='+position(geometry.lowest)+
+      '; .cook-compare.bottom='+position(geometry.compare));
+    assert.ok(geometry.lowest<=desktop.height,'All dish controls fit the desktop fixture');
+    if(n===4)assert.ok(geometry.compare<=desktop.height,'Four dishes and the comparison fit without scrolling');
+    await snap('cook-grid-'+n+'-viewport',page);
+    await gridGeometry(page,fixture,desktop.width);
+    for(const viewport of [{width:320,height:780},desktop]){
+      await page.setViewportSize(viewport);
+      await gridGeometry(page,fixture,viewport.width);
+    }
+    await gridComparison(page,fixture);await quiet();
+    for(const d of fixture.devices){
+      await reset(fixture);
+      const other=fixture.devices.find(x=>x.id!==d.id), c=d.channels[1], card=row(d.id,'1');
+      const token={device_id:d.id,channel:'1',expected_session:d.cook.id,expected_generation:c.generation};
+      const scoped=a=>page.locator('[data-cook-action="'+a+'"][data-device="'+d.id+'"]');
+      let writes=0;
+      const read=async(a)=>{
+        await quiet(++writes);const req=await latest();assert.equal(req.action,a);
+        assert.deepEqual(await page.evaluate(id=>window.panel.data.devices.find(d=>d.id===id),other.id),other,
+          a+': changed the other base');
+        return req.payload;
+      };
+      for(const a of ['edit','rest','extend']){
+        await action(a,card).click();
+        if(a==='edit')await fld('dish').fill('Nome da scartare');
+        if(a==='extend')await fld('hours').fill('16');
+        await action('cancel').click();await quiet(writes);
+        assert.equal(await card.locator('h3').innerText(),c.name);
+      }
+      const prepareAdd=async()=>{
+        await scoped('add').click();await fld('dish').fill('Patate '+d.id);await action('next').click();
+        const options=await fld('assignment').locator('option').evaluateAll(els=>els.map(o=>o.value).filter(Boolean));
+        assert.ok(options.length && options.every(v=>JSON.parse(v)[0]===d.id),'Cross-base probe assignment');
+        await fld('assignment').selectOption(JSON.stringify([d.id,'4']));
+        await fld('target').fill('72');await action('next').click();assert.ok(await page.locator('.cook-review').isVisible());
+        await quiet(writes);
+      };
+      await prepareAdd();await action('cancel').click();await quiet(writes);
+      await prepareAdd();await action('submit').click();
+      const add=await read('start_dish');
+      assert.equal(add.device_id,d.id);assert.equal(add.channel,'4');assert.equal(add.expected_session,d.cook.id);
+      assert.equal(add.expected_generation,d.channels[4].generation);assert.equal(add.name,d.cook.name);
+      assert.equal(add.settings.name,'Patate '+d.id);assert.equal(add.settings.target,72);
+      assert.ok(await row(d.id,'4').isVisible());
+      await action('extend',card).click();await fld('hours').fill('12');await quiet(writes);await action('submit').click();
+      assert.deepEqual(await read('extend'),{...token,hours:12});
+      await action('rest',card).click();await quiet(writes);await action('submit').click();
+      assert.deepEqual(await read('rest'),token);assert.equal(await action('rest',card).count(),0);
+      await action('edit',card).click();await fld('dish').fill(c.name+' nuova');await quiet(writes);await action('submit').click();
+      assert.deepEqual(await read('configure'),{...token,settings:{name:c.name+' nuova'}});
+      const finishToken={...token,expected_generation:token.expected_generation+1};
+      const confirm=async(button,accept)=>{
+        let message;
+        const listener=async dlg=>{message=dlg.message();await (accept?dlg.accept():dlg.dismiss());};
+        page.once('dialog',listener);
+        try {await button.click();} finally {page.off('dialog',listener);}
+        assert.ok(message,'Missing termination confirmation');
+        for(const x of Object.values(other.channels).filter(c=>c.started))assert.ok(!message.includes(x.name),'Foreign dish in confirmation');
+        return message;
+      };
+      for(const accept of [false,true]){
+        const msg=await confirm(action('finish-dish',card),accept);
+        assert.ok(msg.includes(c.name+' nuova') && msg.includes(d.alias));
+        assert.ok(!msg.includes(d.channels[2].name),'Finish dish includes a sibling');
+        if(!accept)await quiet(writes);else assert.deepEqual(await read('finish_dish'),finishToken);
+      }
+      assert.equal(await card.count(),0);assert.ok(await row(other.id,'1').isVisible());
+      assert.ok(await row(d.id,'2').isVisible());
+      for(const accept of [false,true]){
+        const msg=await confirm(scoped('finish'),accept);
+        assert.ok(msg.includes(d.alias) && !msg.includes(c.name+' nuova'));
+        for(const name of [...Object.values(d.channels).slice(1,n/2).map(c=>c.name),'Patate '+d.id])assert.ok(msg.includes(name),name);
+        if(!accept)await quiet(writes);else assert.deepEqual(await read('finish'),{device_id:d.id,expected_session:d.cook.id});
+      }
+      assert.equal(await page.locator('article[data-device="'+d.id+'"][data-probe]').count(),0);
+      assert.ok(await row(other.id,'1').isVisible());
+      // Simulate a subscription replacing the model between rendering a button and clicking it.
+      for(const staleAction of ['finish','finish-dish']){
+        await reset(fixture);
+        await page.evaluate(({id,staleAction})=>{
+          const p=window.panel;p.data=structuredClone(p.data);
+          const d=p.data.devices.find(d=>d.id===id);
+          if(staleAction==='finish')d.session=d.cook.id='replacement-session';
+          else d.channels[1].generation++;
+        },{id:d.id,staleAction});
+        let prompted=false;const acceptStale=async dlg=>{prompted=true;await dlg.accept();};
+        page.once('dialog',acceptStale);
+        try {await (staleAction==='finish'?scoped('finish'):action('finish-dish',card)).click();}
+        finally {page.off('dialog',acceptStale);}
+        await quiet();assert.equal(prompted,false,staleAction+' offered to terminate a replacement');
+      }
+    }
+    await reset(fixture);await gridGeometry(page,fixture,desktop.width);await quiet();
+    await snap('cook-grid-'+n,page.locator('.cook-home'));
+    if(n===4){
+      const hot=row('cucina','2').filter({has:page.locator('.dish-oven[data-zone="high"]')});
+      assert.equal(await hot.count(),1,'Verdure must show the above-maximum state in the preview');
+      assert.ok(await row('terrazza','2').locator('.dish-oven[data-zone="low"]').isVisible(),'Costine must show the below-minimum state');
+      await snap('cook-oven-card',hot);
+    }
+    console.log('PASS real cooking grid: '+n+' dishes, two P1s, responsive toolbar, both tracks and scoped commands on both bases.');
+  }
+}
+
 async function browserTests() {
   const {chromium}=await import(process.env.COOK_PLAYWRIGHT?pathToFileURL(process.env.COOK_PLAYWRIGHT):'playwright');
   const browser=await chromium.launch({headless:true,...(process.env.COOK_BROWSER?{executablePath:process.env.COOK_BROWSER}:{})});
   try {
-    const page=await browser.newPage({viewport:{width:1180,height:850},locale:'it-IT'});
+    await browserCases(browser,true);
+    if(!process.argv.includes('--grid-only') && !process.argv.includes('--oven-only'))await browserCases(browser,false);
+  } finally {await browser.close();}
+}
+async function browserCases(browser,gridOnly) {
+  const page=await browser.newPage({viewport:{width:1180,height:850},locale:'it-IT',...(gridOnly?{timezoneId:'Europe/Rome'}:{})});
+  try {
     const errors=[], denied=[];
     page.on('pageerror',err=>errors.push(err.message));
     await page.route('**/*',async route=>{
@@ -358,6 +730,8 @@ async function browserTests() {
             states[l.control_entities[0]]={state:'7'};
           }
         }
+        if(window.gridMock && action==='extend')device.channels[payload.channel].expires=Date.now()/1000+3600*payload.hours;
+        if(window.gridMock && action==='rest')device.channels[payload.channel].rest=Date.now()/1000+60*device.channels[payload.channel].rest_minutes;
         if(action==='finish_dish') Object.assign(device.channels[payload.channel],{started:null,armed:false,rest:null,snooze:null,generation:4});
         if(action==='finish') {device.session=null;device.cook=null;}
         return updated;
@@ -373,13 +747,15 @@ async function browserTests() {
     const snap=async(name,region,viewport)=>{
       const x=process.argv.find(a=>a.startsWith('--screenshots='));
       const only=process.argv.find(a=>a.startsWith('--screenshot-only='))?.slice('--screenshot-only='.length);
-      if(!x || (only && !only.split(',').includes(name))) return;
-      const dir=resolve(x.slice('--screenshots='.length));await mkdir(dir,{recursive:true});
+      const output=x?.slice('--screenshots='.length) || (gridOnly && process.env.COOK_GRID_SCREENSHOTS);
+      if(!output || (only && !only.split(',').includes(name))) return;
+      const dir=resolve(output);await mkdir(dir,{recursive:true});
       const path=join(dir,name+'.png');
       const previous=page.viewportSize();
       try {
         if(viewport) await page.setViewportSize(viewport);
-        if(region) await region.screenshot({path});else await page.screenshot({path,fullPage:true});
+        if(!region || region===page) await page.screenshot({path,fullPage:!region});
+        else await region.screenshot({path});
       } finally {if(viewport) await page.setViewportSize(previous);}
     };
     async function layout() {
@@ -389,6 +765,12 @@ async function browserTests() {
           const box=el.getBoundingClientRect();return box.right>w+1 || box.left<0 || el.scrollWidth>el.clientWidth+2;
         }).map(el=>el.textContent || el.outerHTML);
       }); assert.deepEqual(bad,[],'Visible controls fit their viewport');
+    }
+    if(gridOnly){
+      const ovenOnly=process.argv.includes('--oven-only');
+      if(ovenOnly || !process.argv.includes('--grid-only'))await ovenReadoutTests(page);
+      if(!ovenOnly)await gridTests(page,{action,fld,row,requests,latest,snap});
+      assert.deepEqual(errors,[]);assert.deepEqual(denied,[]);return;
     }
     await activeTrendTests(page,{row,snap});
     const probeIssues=[];
@@ -474,7 +856,7 @@ async function browserTests() {
     await groupedProbeTests(page,{action,fld,row,requests,latest,snap});
     assert.deepEqual(probeIssues,[],'Probe geometry regressions');
     assert.deepEqual(errors,[]);assert.deepEqual(denied,[]);console.log('PASS offline browser: 1180/390/320 px, atomic wizard, failed retry, per-dish actions and reminder timers, scoped close, concurrent edit and history reuse.');
-  } finally {await browser.close();}
+  } finally {await page.close();}
 }
 async function alertTests(page,{action,fld,row,requests,latest,snap}) {
   const entity=n=>'number.station_probe_'+n+'_advance_command';
@@ -1251,5 +1633,5 @@ async function multiPolicyTests(page,{reset,start,edit,action,fld,row,requests,l
   assert.equal(narrow.margin,(narrow.high-narrow.low)/4);
   console.log('PASS multipoint policies: one target, peak vs full mean, C/F min/max and coverage, no partial mean or cross-lane fallback, archived operands and legacy points.');
 }
-if(process.argv.includes('--browser')) await browserTests();
+if(['--browser','--grid-only','--oven-only'].some(flag=>process.argv.includes(flag))) await browserTests();
 

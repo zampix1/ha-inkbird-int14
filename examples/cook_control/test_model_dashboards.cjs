@@ -218,7 +218,7 @@ async function main(){
             for(const [kind,value,max,count] of [['active',29,29,4],['mean-active',27.5,29,4],['partial-active',28,28,3]]){
               await stage(kind,'cook');
               const label=await reading.locator('[data-food-coverage]').innerText();
-              const operand=await reading.locator('dd').evaluate(d=>d.firstChild.textContent.trim());
+              const operand=(await reading.locator('.dish-instrument b').innerText()).trim();
               assert.equal(operand,display(value),kind+' operand: '+operand);
               assert.ok(label.includes(display(26))&&label.includes(display(max)),kind+' min/max: '+label);
               assert.match(label,new RegExp(count+'\\s*/\\s*4'),kind+' coverage: '+label);
@@ -230,7 +230,7 @@ async function main(){
             await stage('partial-mean-active','cook');
             const partial=await reading.innerText();
             assert.match(partial,/3\s*\/\s*4/);
-            assert.equal(await reading.locator('dd').evaluate(d=>d.firstChild.textContent.trim()),'\u2014','A mean was displayed from an incomplete probe: '+partial);
+            assert.equal((await reading.locator('.dish-instrument b').innerText()).trim(),'\u2014','A mean was displayed from an incomplete probe: '+partial);
             assert.ok((await article.locator('[data-reading=oven]').innerText()).includes(display(110)));
             await stage('legacy-active','cook');
             assert.ok((await reading.innerText()).includes(display(28)),'Legacy active food_3 must still show its own reading');

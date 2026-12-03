@@ -1,8 +1,8 @@
 # Inkbird Cook Control
 
-[ZIP della versione pubblicata 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
+[ZIP Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
 
-Le istruzioni di installazione riguardano lo **ZIP pubblico 1.4.0**. La scelta semplificata per il forno e le opzioni **Primo punto / Media** sono state provate in una versione privata di sviluppo (`1.4.1b1`); non sono incluse in quello ZIP.
+Le istruzioni di installazione riguardano **Cook Control 1.4.1**. Lo ZIP contiene la dashboard e il backend Cook Control, non i driver INT o IHT.
 
 Cook Control aggiunge a Home Assistant una plancia e un backend facoltativi per
 i termometri Inkbird supportati. Prima verifica che il termometro
@@ -28,7 +28,7 @@ calibrazione o connessione può invece influire sulle letture usate da HA.
 
 **Se hai installato lo ZIP 1.4.0**, la scheda per il solo forno chiede la **Sorgente lettura**. **Sensore ambiente** è la testa esposta della sonda wireless selezionata. **Sonda dedicata** usa invece la lettura principale della sonda che hai già scelto: non seleziona una seconda sonda. Usa questa opzione con una **sonda esterna cablata** dell’IHT-2PB posizionata nel forno. Non usare la punta di una sonda wireless per misurare l’aria.
 
-**Nella versione in sviluppo**, apri **Nuova cottura** o modifica una pietanza. Scegli la sonda assegnata; se può svolgere entrambi i ruoli, la domanda è **Cosa vuoi monitorare?**
+**Nella 1.4.1**, apri **Nuova cottura** o modifica una pietanza. Scegli la sonda assegnata; se può svolgere entrambi i ruoli, la domanda è **Cosa vuoi monitorare?**
 
 | Cosa ti interessa | Cosa scegliere |
 | --- | --- |
@@ -37,7 +37,11 @@ calibrazione o connessione può invece influire sulle letture usate da HA.
 
 Se sulla 1.4.0 vedi ancora **Sorgente lettura**, è normale. Se hai già installato la nuova interfaccia, ricarica la pagina (Ctrl+F5 da computer) e riapri la scheda. Ricaricare la pagina non aggiorna la versione installata.
 
-Nel grafico aggiornato della versione in sviluppo, apri **Andamento temperatura** sotto la pietanza. Il cuore e la testa esposta hanno lo stesso asse del tempo, ma scale di temperatura indipendenti. Le linee di riferimento mostrano l’obiettivo attuale e l’eventuale preavviso HA; la fascia nel grafico della testa indica l’intervallo forno impostato. Una sonda per il solo forno mostra solo il grafico del forno. Un vuoto nella curva indica che manca una lettura, non che la temperatura è scesa a zero.
+Nella griglia **Cotture (HA)** le schede si allineano per riga e si dispongono in colonna sugli schermi stretti. **Modifica pietanza**, **Prolunga scadenza** e **Termina pietanza** agiscono sulla singola scheda. **Tolto dal calore: avvia riposo** avvia il riposo di quella pietanza; non la termina. Per un’altra pietanza dello stesso evento usa **Aggiungi pietanza** sotto il nome del termometro. **Termina tutte su questo termometro** chiede conferma ed elenca le pietanze interessate: quelle sull’altra base restano in corso.
+
+Il grafico della singola scheda mostra la temperatura nel tempo. Apri **Andamento temperatura** per i dettagli: il cuore e la testa esposta hanno lo stesso asse del tempo, ma scale di temperatura indipendenti. Le linee di riferimento mostrano l’obiettivo attuale e l’eventuale preavviso HA; la fascia nel grafico della testa indica l’intervallo forno impostato. Una sonda per il solo forno mostra solo il grafico del forno. Un vuoto nella curva indica che manca una lettura, non che la temperatura è scesa a zero. Nel confronto **Sonde in cottura · ultima ora** puoi passare dal cuore al forno e selezionare una pietanza per mostrarne le soglie: questa selezione non cambia gli avvisi.
+
+Se la sonda misura anche l’aria, il valore **Forno/BBQ** nella scheda della pietanza proviene dalla testa esposta. Accanto alla fascia impostata leggi **In fascia**, **Sotto il minimo** o **Sopra il massimo**. È il confronto con l’ultima misura aggiornata, non la conferma di un allarme. Senza fascia la scheda mostra la sola lettura; un dato non recente non viene classificato.
 
 ## Pietanza e camera sulla stessa sonda
 
@@ -152,7 +156,7 @@ validi i permessi esistenti.
 ## Installazione e aggiornamento
 
 1. Scarica **lo ZIP del pacchetto**, non l'archivio del codice sorgente, dalla
-   [release Cook Control 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.0).
+   [release Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.1).
    Estrailo fuori dalla cartella di configurazione di HA. Contiene backend Cook,
    package YAML, moduli web e definizione della plancia, non i driver.
 2. **Stai aggiornando?** Termina le cotture attive o pianifica l'interruzione.
@@ -171,7 +175,7 @@ validi i permessi esistenti.
    e package. Ricaricare il browser non carica le modifiche Python. Nelle risorse
    della plancia aggiungi un solo **modulo JavaScript** con questo URL. Se stai
    aggiornando, modifica la risorsa Cook Control esistente, senza duplicarla:
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0`.
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1`.
 5. Usa il file [dashboard.yaml](dashboard.yaml) come configurazione grezza di
    una **plancia dedicata a Cook Control** (nello ZIP: `cook-control/dashboard.yaml`).
    La strategia è `custom:inkbird-cook-control`. Ricarica il browser o l'app Companion.
