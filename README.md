@@ -52,6 +52,9 @@ Select the model printed on your device, not the closest-looking station. These 
     <td align="center"><img src="https://raw.githubusercontent.com/zampix1/ha-inkbird-int14/main/docs/images/int12e-product.jpg" alt="INT-12E-BW station with black and white probes" width="150"><br><strong>INT-12E-BW</strong><br>2 probes &middot; 10 temperatures<br>Community-validated BLE, including ESPHome proxies.<br>Read-only temperatures and batteries.</td>
     <td align="center"><img src="https://raw.githubusercontent.com/zampix1/ha-inkbird-int14/main/docs/images/int11i-product.jpg" alt="White INT-11I-B base with one probe" width="150"><br><strong>INT-11I-B</strong><br>1 mapped probe temperature<br>Experimental, community-tested GATT reads.<br>Read-only temperature and base/probe batteries.</td>
   </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/images/int11s-product.jpg" alt="White Inkbird INT-11S-B charging case and wireless probe" width="150"><br><strong>INT-11S-B</strong><br>1 probe &middot; 4 food temperatures and 1 ambient temperature<br>Experimental local BLE with case and probe batteries.<br><a href="docs/model_profiles.md#int-11s-b-experimental-ble">Food target and pre-alert controls</a></td>
+  </tr>
 </table>
 
 Station temperature is additional where supported. Other profiles are **cataloged only** unless the [full model guide](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/model_profiles.md) says otherwise: listing a model does not enable live readings or writes. INT-14S has separate, disabled-by-default diagnostic write tests, not normal settings controls.
