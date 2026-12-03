@@ -1,7 +1,7 @@
-import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,historyTracks,pointLabel,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.0';
-import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.0';
-import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.0';
-import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.0';
+import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,historyTracks,pointLabel,foodPolicies,foodValue,archiveFoodLabel,archiveFoodStats,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.1';
+import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.1';
+import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.1';
+import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.1';
 
 const style = `
 :host{display:block;color:var(--primary-text-color);font:14px system-ui;letter-spacing:0;max-width:1400px;margin:0 auto;padding:12px 20px 28px}
@@ -46,7 +46,7 @@ class CookPanel extends HTMLElement {
   connectedCallback(){this.alive=true;this.connect();this.clock=setInterval(()=>this.render(),5000);}
   disconnectedCallback(){this.alive=false;this.unsubscribe?.();this.unsubscribe=null;this.connection=null;this.resize?.disconnect();clearInterval(this.clock);}
   t(en,it){return this.language==='Italiano'?it:en;}
-  get pageTitle(){return this.config?.presets?this.t('Preset library','Libreria preset'):this.config?.device?this.t('Physical thermometer settings','Impostazioni termometri fisici'):this.config?.test?this.t('Notification tests','Prove degli avvisi'):this.config?.history?this.t('Cooking history','Storico cotture'):this.t('Cooks and Home Assistant alerts','Cotture e avvisi Home Assistant');}
+  get pageTitle(){return this.config?.presets?this.t('Preset library','Libreria preset'):this.config?.device?this.t('Physical thermometers','Termometri fisici'):this.config?.test?this.t('Notification tests','Prove degli avvisi'):this.config?.history?this.t('Cooking history','Storico cotture'):this.t('Cooks and Home Assistant alerts','Cotture e avvisi Home Assistant');}
   get unit(){return this._hass?.states['input_select.inkbird_unit']?.state?.includes('F')?'F':'C';}
   temp(value){return temp(value,this.unit);}
   stallValue(field,value){const converted=field==='rate'?celsiusTemperatureDelta(Number(value),this.unit):field==='min_temp'?celsiusTemperature(Number(value),this.unit):Number(value);return Math.round(converted*10000)/10000;}
@@ -123,6 +123,8 @@ class CookPanel extends HTMLElement {
   }
   renderDevice(d){
     const t=(en,it)=>this.t(en,it);
+    const hasControls=d.model==='int14_bw' && (d.layout.some(row=>row.control_entities?.length) ||
+      (d.inspection||[]).some(id=>/^(button|number|select)\./.test(id)));
     const lead=l=>{
       const current=prealarmControl(this._hass,d,l);
       if(!current)return '';
@@ -132,7 +134,7 @@ class CookPanel extends HTMLElement {
       return `<label class="field">${t('Thermometer: warn me before the target','Termometro: avvisami prima dell’obiettivo')}<select data-prealarm="${e(l.id)}" ${!ready||this.leadPending?'disabled':''}>${placeholder}${choices.map(([v,label])=>`<option value="${v}" ${v===current.raw?'selected':''}>${e(label)}</option>`).join('')}</select></label>${current.raw!==null&&!ready?'<small>'+t('Waiting for the other probe values.','In attesa dei valori delle altre sonde.')+'</small>':''}`;
     };
     return `<div class="toolbar"><label>${t('Thermometer','Termometro')} <select id="device">${this.data.devices.map(x=>`<option value="${e(x.id)}" ${x.id===d.id?'selected':''}>${e(x.alias)}</option>`).join('')}</select></label><button class="icon" id="rename" title="${t('Rename thermometer','Rinomina termometro')}" aria-label="${t('Rename thermometer','Rinomina termometro')}"><ha-icon icon="mdi:pencil-outline"></ha-icon></button></div>
-      <h2>${e(d.alias)}</h2><p>${t('These are the thermometer readings and physical controls, not the Home Assistant cooking alerts.','Qui trovi letture e comandi del termometro, non gli avvisi di cottura di Home Assistant.')}</p>
+      <h2>${e(d.alias)}</h2><p>${hasControls?t('Thermometer settings. Set cooking alerts in Cooks (HA).','Impostazioni del termometro. Gli avvisi si regolano in Cotture (HA).'):t('Read-only. Set cooking alerts in Cooks (HA).','Sola lettura. Gli avvisi si regolano in Cotture (HA).')}</p>
       <div class="connection-live">${this.renderConnection(d)}</div><div class="native-device"></div>
       <div class="grid">${d.layout.map(layout=>`<section class="device-detail" data-channel="${e(layout.id)}"><h3>${e(this.channelName(d,layout,{name:layout.name}))}</h3><div data-native-channel="${e(layout.id)}"></div>${lead(layout)}</section>`).join('')}</div>`;
   }
@@ -178,10 +180,12 @@ class CookPanel extends HTMLElement {
       ' &plusmn; '+displayTemperatureDelta(b.tolerance,this.unit).toFixed(1)+' &deg;'+this.unit:''):
       !Number.isFinite(b?.high)?'':b.low==null?'&le; '+this.temp(b.high):this.temp(b.low)+' &ndash; '+this.temp(b.high);
     const dishLimits=d=>{
-      const food=pointLabel(d.food_sensor,t)||pointLabel('temperature',t);
+      const food=archiveFoodLabel(d.food_sensor,t);
       const bandLabel=d.band?.source==='ambient'?pointLabel('ambient',t):t('Chamber (dedicated probe)','Camera (sonda dedicata)');
       const limits=d.band?[bandLabel+': '+bandText(d.band)]:
-        d.target>0?[food+': '+this.temp(d.target)]:[];
+        d.target>0?[(food||t('Food target','Obiettivo al cuore'))+': '+this.temp(d.target)]:food?[food]:[];
+      const stats=archiveFoodStats(d.food_stats,this.unit,t);
+      if(stats)limits.push(stats);
       if(d.chamber_band)limits.push(pointLabel('ambient',t)+': '+bandText(d.chamber_band));
       return limits.length?' &middot; '+limits.join(' &middot; '):'';
     };
@@ -218,6 +222,13 @@ class CookPanel extends HTMLElement {
         return `<span style="--line:${track.color};border-bottom-style:${group==='chamber'?'dashed':'solid'}">${t('Probe','Sonda')} ${e(track.channel)}${name} &middot; ${pointLabel(track.id,t)}: ${this.temp(track.points.at(-1)?.y)}</span>`;
       }).join('')}</div></div>`;
     }).join('');
+    const recorded=Object.entries(h.samples.at(-1)?.channels||{}).flatMap(([channel,c])=>{
+      const policy=foodPolicies.includes(c.food_sensor)?archiveFoodLabel(c.food_sensor,t):'';
+      const stats=archiveFoodStats(c.food_stats,this.unit,t);
+      if(!policy&&!stats)return [];
+      const value=policy?policy+': '+foodValue(c.temperature,this.unit):'';
+      return [`<div data-history-policy><strong>${t('Probe','Sonda')} ${e(channel)}</strong> &middot; ${[value,stats].filter(Boolean).map(e).join(' &middot; ')}</div>`];
+    }).join('');
     const p=h.pageIndex;
     return style+list+`<section class="archive-detail"><h2>${e(s.name)}</h2><p>${e(date(s.started))} &middot; ${duration(s)} &middot; ${outcome(s.outcome)}</p>
       ${(s.dishes||[]).map(d=>`<div>${e(d.name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)} &middot; ${duration(d)} &middot; ${outcome(d.outcome)}${dishLimits(d)}</div>`).join('')}
@@ -228,7 +239,7 @@ class CookPanel extends HTMLElement {
       <div class="row"><button data-history-page="" ${p==null?'disabled':''}>${t('Overview','Panoramica')}</button>
       ${pages?`<form data-history-jump class="row"><label>${t('Sample page','Pagina campioni')} <input name="page" type="number" min="1" max="${pages}" required value="${(p??0)+1}"> / ${pages}</label><button>${t('Open','Apri')}</button></form>`:''}</div>
       <small>${p==null&&h.total_samples>h.samples.length?t('Sampled overview','Panoramica campionata')+': ':''}${h.samples.length} / ${h.total_samples} ${t('samples','campioni')}</small>
-      ${legend?`<h4>${t('Last sample shown','Ultimo campione visualizzato')}</h4>${legend}`:''}
+      ${legend||recorded?`<h4>${t('Last sample shown','Ultimo campione visualizzato')}</h4>${legend}${recorded}`:''}
       <canvas aria-label="${t('Recorded temperatures','Temperature registrate')}" role="img"></canvas><small>${t('Solid: food. Dashed: chamber. Gaps: no fresh reading.','Linea continua: cuore. Tratteggio: camera. Vuoti: nessuna lettura recente.')}</small>
       <h3>${t('Latest events','Ultimi eventi')} (${h.events.length} / ${h.total_events})</h3>${[...h.events].reverse().map(v=>`<div class="event"><small>${e(date(v.at))}</small> &middot; ${this.eventText(v)}</div>`).join('')}</section>`;
   }
@@ -240,10 +251,17 @@ class CookPanel extends HTMLElement {
       const kind={target:t('Food target reached','Obiettivo al cuore raggiunto'),early:t('Food early warning','Preavviso al cuore'),
         chamber_high:t('Chamber above limit','Camera sopra limite'),chamber_low:t('Chamber below limit','Camera sotto limite'),
         band_high:t('Above monitored range','Sopra intervallo monitorato'),band_low:t('Below monitored range','Sotto intervallo monitorato')}[n.kind];
-      if(kind){parts.push(kind);if(n.food_sensor)parts.push(pointLabel(n.food_sensor,t));if(Number.isFinite(n.temperature))parts.push(this.temp(n.temperature));}
+      if(kind){
+        parts.push(kind);
+        const food=['target','early'].includes(n.kind), policy=food && foodPolicies.includes(n.food_sensor);
+        if(food && archiveFoodLabel(n.food_sensor,t))parts.push(archiveFoodLabel(n.food_sensor,t));
+        if(Number.isFinite(n.temperature))parts.push(policy?foodValue(n.temperature,this.unit):this.temp(n.temperature));
+        const coverage=food?archiveFoodStats(n.food_stats,this.unit,t):'';
+        if(coverage)parts.push(coverage);
+      }
     }
     if(event.channel){const layout=this.history?.summary?.layout?.find(c=>c.id===event.channel);parts.push(layout?.name||this.t('Probe','Sonda')+' '+event.channel);}
-    if(event.settings){const s=event.settings;if(s.name)parts.push(s.name);if(Number.isFinite(s.target))parts.push(this.t('HA target','Soglia HA')+': '+this.temp(s.target));if(typeof s.armed==='boolean')parts.push(s.armed?this.t('HA alarm on','Allarme HA attivo'):this.t('HA alarm off','Allarme HA spento'));}
+    if(event.settings){const s=event.settings;if(s.name)parts.push(s.name);const food=archiveFoodLabel(s.food_sensor,(en,it)=>this.t(en,it));if(food)parts.push(food);if(Number.isFinite(s.target))parts.push(this.t('HA target','Soglia HA')+': '+this.temp(s.target));if(typeof s.armed==='boolean')parts.push(s.armed?this.t('HA alarm on','Allarme HA attivo'):this.t('HA alarm off','Allarme HA spento'));}
     if(event.result)parts.push(event.result);
     return parts.map(e).join(' &middot; ');
   }

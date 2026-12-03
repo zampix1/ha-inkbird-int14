@@ -22,7 +22,21 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .delivery import plan, send
-from .engine import Engine, announcement, number
+from .engine import (
+    BAND_KINDS,
+    CHAMBER_KINDS,
+    FOOD_POLICIES,
+    MULTI_MODELS,
+    Engine,
+    announcement,
+    draft_food_source,
+    number,
+    policy_reading,
+    sensor_groups,
+    sensor_limits,
+    valid_food_source,
+    within_limits,
+)
 
 DOMAIN = "inkbird_cook_control"
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
@@ -89,6 +103,7 @@ def discover(hass):
             matches = [e.entity_id for e in entities if (e.unique_id or "").endswith(suffix) and e.entity_id.startswith(domain + ".")]
             return matches[0] if len(matches) == 1 else None
 
+        read_only_int = model in {"int14s_bw", "int12e_bw", "int11i_b"}
         layout = []
         for index, keys in enumerate(schema, 1):
             sensors = []
@@ -113,7 +128,7 @@ def discover(hass):
                     "ambient_entity": next((s["entity"] for s in sensors if s["group"] == "ambient"), None),
                     "battery_entity": None if iht else find(f"_probe_{index}_battery"),
                     "connected_entity": find(f"_probe_{index}_connect", "binary_sensor") if model == "int14_bw" else None,
-                    "target_entity": find(f"_probe_{index}_target_high_temp"),
+                    "target_entity": None if read_only_int else find(f"_probe_{index}_target_high_temp"),
                     **({"prealarm_entity": find(f"_probe_{index}_advance_command", "number")} if model == "int14_bw" else {}),
                     "control_entities": [
                         entity
@@ -165,6 +180,8 @@ def discover(hass):
                         ("_battery_low_candidate", "binary_sensor"),
                     )
                     if model == "int14_bw" or domain in {"sensor", "binary_sensor"}
+                    if not read_only_int or suffix in {"_base_battery", "_ble_connected", "_active_transport", "_base_temp"}
+                    if suffix != "_base_temp" or model != "int11i_b"
                     if (entity := find(suffix, domain))
                 ],
             }
@@ -340,6 +357,7 @@ class Manager:
 
     def read(self):
         result = {}
+        now = time.time()
         for key, device in self.engine.data["devices"].items():
             epochs = [number(state_value(self.hass, entity)) for entity in device.get("epochs", [])]
             epoch = max((value for value in epochs if value is not None), default=None)
@@ -365,6 +383,9 @@ class Manager:
                         connection=connection,
                         legacy_iht=legacy and device["model"] == "iht2pb" and sid == "temperature",
                     )
+                    value = points[sid]["value"]
+                    if value is not None and not within_limits(value, sensor_limits(device, channel["id"], sid)):
+                        points[sid], sources[sid] = {"value": None, "epoch": None}, "outside_sensor_range"
                 first_food = next((point["id"] for point in sensors if point["group"] == "food"), None)
                 selected = device["channels"][channel["id"]].get("food_sensor", first_food)
                 food, ambient = points.get(selected, {}), points.get("ambient", {})
@@ -382,9 +403,34 @@ class Manager:
                     "battery_low": state_value(self.hass, device.get("battery_low_entity")) == "on",
                     "epoch": food.get("epoch"),
                     "ambient_epoch": ambient.get("epoch"),
+                    **(policy_reading(points, selected, now) if selected in FOOD_POLICIES and device["model"] in MULTI_MODELS else {}),
                 }
         self.readings = result
         return result
+
+    def chamber_registered(self, device, channel, source):
+        # HA may keep a last state after an entity is disabled. Compare the
+        # current registry with the role and entity used by this cook.
+        current = next((d for d in discover(self.hass) if d["id"] == device["id"]), None)
+        if not current or current["model"] != device["model"] or source not in ("ambient", "temperature"):
+            return False
+        field = "ambient_entity" if source == "ambient" else "entity"
+
+        def entity(descriptor):
+            probe = next((p for p in descriptor["layout"] if p["id"] == channel), {})
+            if "temperature_sensors" in probe:
+                return next((p["entity"] for p in probe["temperature_sensors"] if p["id"] == source), None)
+            return probe.get(field)
+
+        return bool((registered := entity(current)) and registered == entity(device))
+
+    def chamber_deliverable(self, event, now):
+        device = self.engine.data["devices"].get(event["device_id"])
+        return bool(
+            device
+            and self.chamber_registered(device, event["channel"], event.get("sensor"))
+            and self.engine.chamber_deliverable(event, self.read(), now)
+        )
 
     def check_dish_readings(self, device, channel, settings, *, starting, guarded, now):
         if not isinstance(settings, dict):
@@ -393,6 +439,12 @@ class Manager:
         if layout is None:
             raise ValueError("Probe is no longer registered")
         config = device["channels"][channel]
+        for field in ("band", "chamber_band"):
+            rule = settings.get(field, config.get(field) if not starting and settings.get("armed") else None)
+            if rule is not None:
+                self.engine.probe_band(device, channel, rule, combined=field == "chamber_band")
+                if not self.chamber_registered(device, channel, rule["source"]):
+                    raise ValueError("Chamber sensor is no longer registered on this probe")
         # Legacy clients used unguarded commands, including
         # before rediscovery on upgrade. Modern descriptors are always checked.
         if "temperature_sensors" not in layout and not guarded and not {"food_sensor", "chamber_band"} & settings.keys():
@@ -408,9 +460,9 @@ class Manager:
             raise ValueError("Invalid temperature band")
         row = self.read()[device["id"]][channel]
         points = row["sensor_readings"]
-        default = next((sid for sid in points if sid != "ambient"), None)
-        selected = settings.get("food_sensor", default if starting else config.get("food_sensor", default))
-        if "food_sensor" in settings and (not isinstance(selected, str) or selected == "ambient" or selected not in points):
+        groups = sensor_groups(layout)
+        selected = draft_food_source(device, groups, config, settings, starting)
+        if "food_sensor" in settings and not valid_food_source(device, groups, selected):
             raise ValueError("Select an available food sensor on this probe")
         primary = "ambient" if band and band.get("source") == "ambient" else selected
         required = []
@@ -421,6 +473,11 @@ class Manager:
                 raise ValueError("A separate chamber range requires a food point and an ambient sensor")
             required.append("ambient")
         for sid in required:
+            if sid in FOOD_POLICIES:
+                if not valid_food_source(device, groups, sid) or policy_reading(points, sid, now)["temperature"] is None:
+                    requirement = "all four fresh food points" if sid == "food_mean" else "at least one fresh food point"
+                    raise ValueError(f"This policy requires {requirement}")
+                continue
             point = points.get(sid, {})
             stamp = point.get("epoch")
             if point.get("value") is None or stamp is None or not -60 <= now - stamp <= 120:
@@ -462,13 +519,18 @@ class Manager:
                     if not any((c.get("entity") or "").startswith(prefix + "_") for c in device["layout"]):
                         continue
                     self.engine.data["initial_device"] = key
-                    for channel in device["channels"]:
+                    for probe in device["layout"]:
+                        channel = probe["id"]
                         target = number(state_value(self.hass, f"input_number.inkbird_target_{channel}")) or 0
                         name = state_value(self.hass, f"input_text.inkbird_name_{channel}")
                         armed = state_value(self.hass, f"input_boolean.bbq_probe_{channel}_enabled") == "on"
                         patch = {"target": target, "armed": armed and target > 0}
                         if name and name not in {"unknown", "unavailable"}:
                             patch["name"] = name
+                        # Old helpers may contain a food target outside the probe's range.
+                        # Leave those helpers untouched; don't arm or clamp an invalid target.
+                        if not within_limits(target, sensor_limits(device, channel, "temperature")):
+                            patch.update(target=0, armed=False)
                         self.engine.configure(key, channel, patch, time.time())
                         if armed and state_value(self.hass, f"input_text.bbq_last_alert_{channel}") not in {
                             None,
@@ -503,7 +565,7 @@ class Manager:
         if not self.ready or self.lock.locked():
             return
         async with self.lock:
-            self.engine.discover(discover(self.hass))
+            discovered_changes = self.engine.discover(discover(self.hass))
             notices, changed = self.engine.tick(
                 self.read(),
                 time.time(),
@@ -517,7 +579,7 @@ class Manager:
             for notice in notices:
                 self.enqueue(notice)
             changed = self.engine.expire_deliveries(time.time()) or changed
-            if changed or notices:
+            if changed or notices or discovered_changes:
                 try:
                     await self.save()
                     for sid in list(self.engine.histories):
@@ -588,9 +650,15 @@ class Manager:
                     return
                 event, key, output = job
                 # The output may have waited while another announcement was playing.
-                if (event["kind"] == "early" and not self.engine.early_deliverable(event, self.readings, time.time())) or (
-                    event["kind"] in {"chamber_high", "chamber_low"}
-                    and not self.engine.chamber_deliverable(event, self.read(), time.time())
+                if (
+                    not self.engine.food_notice_in_range(event)
+                    or (
+                        event["kind"] == "early"
+                        and not self.engine.early_deliverable(
+                            event, self.read() if event.get("food_sensor") in FOOD_POLICIES else self.readings, time.time()
+                        )
+                    )
+                    or (event["kind"] in CHAMBER_KINDS | BAND_KINDS and not self.chamber_deliverable(event, time.time()))
                 ):
                     output.update(state="cancelled", error=None)
                     await self.save()
@@ -665,7 +733,7 @@ class Manager:
                 event = self.engine.data["outbox"].get(payload.get("notice_id"))
                 if not event:
                     raise ValueError("Unknown notification")
-                if event["kind"] in {"chamber_high", "chamber_low"} and not self.engine.chamber_deliverable(event, self.read(), now):
+                if event["kind"] in CHAMBER_KINDS | BAND_KINDS and not self.chamber_deliverable(event, now):
                     raise ValueError("The chamber alert is no longer current")
                 selected = {
                     key
@@ -703,6 +771,8 @@ class Manager:
                 action = "start_dish"
             if action == "test":
                 device = self.engine.data["devices"][key]
+                if not device["layout"]:
+                    raise ValueError("No registered probe for this thermometer")
                 notice = {
                     "device_id": key,
                     "device_name": device["alias"],

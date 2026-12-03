@@ -1,4 +1,4 @@
-import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.4.0';
+import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.4.1';
 
 const profiles = {
   food: ['Food', 'Pietanza'],
@@ -75,11 +75,11 @@ function renderEditor(panel, draft) {
     <label class="field">${t('Preset name','Nome preset')}<input data-library-field="name" maxlength="100" required value="${e(draft.name)}"></label>
     <label class="field">${t('Profile','Profilo')}<select data-library-field="profile">${Object.keys(profiles).map(p=>`<option value="${p}" ${p===draft.profile?'selected':''}>${profileName(panel,p)}</option>`).join('')}</select></label>
     ${!band ? numeric('target',t('Food target','Obiettivo al cuore')+' \u00b0'+unit,draft.target) : `
-      <label class="field">${t('Reading','Lettura')}<select data-library-field="source"><option value="ambient" ${band.source==='ambient'?'selected':''}>${t('Ambient sensor','Sensore ambiente')}</option><option value="temperature" ${band.source==='temperature'?'selected':''}>${t('Dedicated probe','Sonda dedicata')}</option></select></label>
       <div class="row">${numeric('low',t('Minimum (optional)','Minimo (facoltativo)')+' \u00b0'+unit,band.low,displayTemperature,false)}
       ${numeric('high',t('Maximum','Massimo')+' \u00b0'+unit,band.high)}</div>
+      <details><summary>${t('Alert options','Opzioni avviso')}</summary>
       <div class="row">${numeric('delay',t('Alert delay (min)','Ritardo avviso (min)'),band.delay,v=>v)}
-      ${numeric('margin',t('Reset hysteresis','Isteresi di rientro')+' \u00b0'+unit,band.margin,displayTemperatureDelta)}</div>`}
+      ${numeric('margin',t('Re-arm margin','Margine per riattivare l’avviso')+' \u00b0'+unit,band.margin,displayTemperatureDelta)}</div></details>`}
     <div class="row">${draft.builtin?'':button('save',draft.id?t('Save changes','Salva modifiche'):t('Save','Salva'),'content-save-outline',false,true)}
     ${draft.id?button('save-as',t('Save as new','Salva come nuovo'),'content-save-plus-outline',false,draft.builtin):''}
     ${button('cancel',t('Cancel','Annulla'),'close')}</div></form>`;
@@ -124,8 +124,7 @@ function editField(panel, field, value) {
     if (value==='food') delete draft.band;
     else draft.band ??= emptyBand();
     panel.render(true);
-  } else if (field==='source') draft.band.source=value;
-  else {
+  } else {
     const convert = field==='margin' ? celsiusTemperatureDelta : field==='delay' ? v=>v : celsiusTemperature;
     const number = value==='' ? null : Number(convert(Number(value),panel.unit).toFixed(6));
     if (field==='target') draft.target=number;

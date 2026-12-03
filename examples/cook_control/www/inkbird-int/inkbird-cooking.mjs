@@ -1,7 +1,8 @@
-import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta, formatTemperature, recordedPoint} from './inkbird-cook-session.mjs?v=1.4.0';
-import {probeColor, probeFigure, sparkline} from './inkbird-cook-visuals.mjs?v=1.4.0';
-import {presetGroups, presetName} from './inkbird-cook-presets.mjs?v=1.4.0';
-import {prealarmControl, prealarmChoices, prealarmReady, writePrealarm} from './inkbird-cook-equipment.mjs?v=1.4.0';
+import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta, formatTemperature, recordedPoint, pointLabel, foodPolicies, foodOperand, foodValue, foodCoverage} from './inkbird-cook-session.mjs?v=1.4.1';
+import {probeColor, probeFigure, dishGauge, cookTrendLane} from './inkbird-cook-visuals.mjs?v=1.4.1';
+import {presetGroups, presetName} from './inkbird-cook-presets.mjs?v=1.4.1';
+import {comparison, compareStyle} from './inkbird-cook-compare.mjs?v=1.4.1';
+import {prealarmControl, prealarmChoices, prealarmReady, writePrealarm} from './inkbird-cook-equipment.mjs?v=1.4.1';
 
 const draftKey = 'inkbird-cook-draft';
 const icon = name => '<ha-icon aria-hidden="true" icon="mdi:' + name + '"></ha-icon>';
@@ -37,50 +38,121 @@ function fresh(r, source = 'temperature') {
   return !!c.fresh && source===(c.band?.source || 'temperature');
 }
 const grouped=(p,r)=>p.data.capabilities?.grouped_probe_sensors===true && Array.isArray(r?.l.temperature_sensors);
+const modelKey=r=>String(r?.d.model || '').toLowerCase().replace(/[-_ ]/g,'');
+const wired=r=>modelKey(r)==='iht2pb' && ['2','3'].includes(String(r.l.id));
+const supportsHead=r=>modelKey(r)!=='iht2pb' && modelKey(r)!=='int11ib' && (modelKey(r)!=='int12bw' || String(r.l.id)==='1');
 function points(p,r) {
   if(!r) return [];
-  if(grouped(p,r)) return r.l.temperature_sensors.filter(s=>s?.entity && ((s.group==='food' && /^(temperature|food_[1-4])$/.test(s.id)) || (s.group==='ambient' && s.id==='ambient')));
-  return [{id:'temperature',group:'food'},...(r.l.ambient_entity?[{id:'ambient',group:'ambient'}]:[])];
+  if(grouped(p,r)) return r.l.temperature_sensors.filter(s=>s?.entity && ((s.group==='food' && /^(temperature|food_[1-4])$/.test(s.id)) || (s.group==='ambient' && s.id==='ambient' && supportsHead(r))));
+  return [...(r.l.entity || (!('entity' in r.l) && 'temperature' in r.c)?[{id:'temperature',group:'food'}]:[]),
+    ...(r.l.ambient_entity && supportsHead(r)?[{id:'ambient',group:'ambient'}]:[])];
 }
 const foods=(p,r)=>points(p,r).filter(s=>s.group==='food');
-const hasAmbient=(p,r)=>points(p,r).some(s=>s.group==='ambient');
+const policiesOn=(p,r)=>p.data.capabilities?.multi_food_policies===true && grouped(p,r) &&
+  ['int14sbw','int12ebw'].includes(modelKey(r)) && foods(p,r).some(s=>/^food_[1-4]$/.test(s.id));
+const policyText=(p,id)=>id==='first_to_target'?p.t('When the first point reaches the target','Al primo punto che raggiunge l’obiettivo'):
+  p.t('When the mean reaches the target','Quando la media raggiunge l’obiettivo');
+function ovenSource(p,r) {
+  if(!r)return null;
+  const iht=modelKey(r)==='iht2pb', id=iht?'temperature':'ambient', group=iht?'food':'ambient';
+  if(iht?!wired(r):!supportsHead(r) || !/^in[tg]\d/.test(modelKey(r)))return null;
+  if('chamber_source' in r.c && r.c.chamber_source!==id)return null;
+  // If a descriptor list exists, an absent member cannot be recovered from a legacy alias.
+  if(Array.isArray(r.l.temperature_sensors) && !r.l.temperature_sensors.some(s=>s?.entity && s.id===id && s.group===group))return null;
+  return points(p,r).some(s=>s.id===id && s.group===group)?id:null;
+}
+const hasAmbient=(p,r)=>ovenSource(p,r)==='ambient';
+function ratedRange(r,id,oven=id==='ambient') {
+  if(!r || !id)return null;
+  const published=oven?r.c.chamber_limits_c:r.c.food_limits_c;
+  if(Array.isArray(published) && published.length===2 && published.every(finite) && published[0]<published[1])return published;
+  const model=modelKey(r);
+  if(id==='ambient' && supportsHead(r) && ['int12bw','int14bw','int14sbw','int12ebw'].includes(model))return [0,300];
+  if(id==='temperature' && ['int12bw','int14bw','int11ib'].includes(model))return [-10,100];
+  if((/^food_[1-4]$/.test(id) || foodPolicies.includes(id)) && ['int14sbw','int12ebw'].includes(model))return [-10,100];
+  return model==='iht2pb' && ['1','2','3'].includes(String(r.l.id)) && id==='temperature'?[-50,300]:null;
+}
 const coreTitle=p=>p.t('Food core','Cuore');
 const chamberTitle=p=>p.t('External head (chamber)','Testa esterna (camera)');
-const pointName=(p,id)=>id==='ambient'?chamberTitle(p):id?.startsWith('food_')?coreTitle(p)+' '+id.slice(5):coreTitle(p);
+const pointName=(p,id)=>pointLabel(id,p.t.bind(p)) || coreTitle(p);
 function reading(p,r,id) {
+  if(foodPolicies.includes(id) && policiesOn(p,r))return foodOperand(id,key=>reading(p,r,key));
+  if(!points(p,r).some(s=>s.id===id))return {value:null,epoch:null,fresh:false};
+  let point;
   if(grouped(p,r)) {
     const {value,epoch}=r.c.sensor_readings?.[id] || {},age=timestamp()-epoch;
-    return {value,epoch,fresh:finite(value) && finite(epoch) && age>=-60 && age<=120};
-  }
-  return {value:r.c[id],epoch:id==='ambient' && 'ambient_epoch' in r.c?r.c.ambient_epoch:r.c.epoch,fresh:fresh(r,id)};
+    point={value,epoch,fresh:finite(value) && finite(epoch) && age>=-60 && age<=120};
+  } else point={value:r.c[id],epoch:id==='ambient' && 'ambient_epoch' in r.c?r.c.ambient_epoch:r.c.epoch,fresh:fresh(r,id)};
+  const limits=ratedRange(r,id);
+  if(r.c.sensor_freshness_sources?.[id]==='outside_sensor_range' || (limits && finite(point.value) && !inside(point.value,...limits)))
+    return {value:null,epoch:null,fresh:false,outside:true};
+  return point;
 }
 const available=(p,r)=>points(p,r).some(s=>reading(p,r,s.id).fresh);
-const readingStatus=(p,v)=>!finite(v.value)?p.t('Offline','Offline'):v.fresh?p.t('Current','Aggiornata'):p.t('Stale','Non recente');
-function groupedReadings(p,r) {
-  const sensors=points(p,r);
-  return '<div class="probe-readings">'+['food','ambient'].map(group=>{
-    const members=sensors.filter(s=>s.group===group);
-    if(!members.length)return '';
-    return '<div data-sensor-group="'+group+'"><strong>'+e(group==='food'?coreTitle(p):chamberTitle(p))+'</strong>'+
-      members.map(s=>{
-        const v=reading(p,r,s.id);
-        return '<div data-sensor-id="'+e(s.id)+'">'+(members.length>1?e(pointName(p,s.id))+': ':'')+e(p.temp(v.value))+' · '+e(readingStatus(p,v))+'</div>';
-      }).join('')+'</div>';
-  }).join('')+'</div>';
+const ovenReady=(p,r)=>!!ovenSource(p,r) && reading(p,r,ovenSource(p,r)).fresh;
+const assignable=(p,r,role)=>role==='band'?ovenReady(p,r):foods(p,r).some(s=>reading(p,r,s.id).fresh);
+const readingStatus=(p,v)=>v.outside?p.t('Outside sensor range','Fuori campo'):v.stats && !v.fresh?p.t('Insufficient fresh points','Punti aggiornati insufficienti'):!finite(v.value)?p.t('Offline','Offline'):v.fresh?p.t('Current','Aggiornata'):p.t('Stale','Non recente');
+const readingLabel=(p,kind)=>kind==='oven'?p.t('Oven/BBQ','Forno/BBQ'):p.t('Food temperature','Temperatura della pietanza');
+function groupedReadings(p,r,primary=null) {
+  const food=foods(p,r), selected=policiesOn(p,r) && !hasDish(r.d,r.c)?'first_to_target':grouped(p,r)?r.c.food_sensor || food[0]?.id:'temperature';
+  const head=hasAmbient(p,r), rows=[];
+  if(food.length && primary!=='food' && !(primary==='oven' && wired(r)))rows.push(['food',selected]);
+  if(head && !primary)rows.push(['oven','ambient']); // Active dishes render the head beside the food dial.
+  const compact=rows.map(([kind,id])=>{
+    const v=reading(p,r,id);
+    return '<div data-reading="'+kind+'"><strong>'+e(readingLabel(p,kind))+(v.stats?' · '+e(pointName(p,id)):'')+'</strong><div>'+e(v.stats?foodValue(v.value,p.unit):p.temp(v.value))+' · '+e(readingStatus(p,v))+'</div>'+
+      (v.stats?'<div data-food-coverage>'+e(foodCoverage(v.stats,p.unit,p.t.bind(p)))+'</div>':'')+'</div>';
+  }).join('');
+  const details=food.length>1?section(p,'food-points:'+r.d.id+':'+r.l.id,p.t('Food sensing points','Punti di misura della pietanza'),food.map(s=>{
+    const v=reading(p,r,s.id);
+    return '<div data-sensor-id="'+e(s.id)+'">'+e(pointName(p,s.id))+': '+e(p.temp(v.value))+' · '+e(readingStatus(p,v))+'</div>';
+  }).join('')):'';
+  return compact || details?'<div class="probe-readings">'+compact+details+'</div>':'';
 }
-const sourceName = (p, band) => !band ? p.t('Food core','Cuore') : band.source === 'ambient' ? p.t('Ambient sensor','Sensore ambiente') : p.t('Dedicated probe','Sonda dedicata');
+const sourceName = (p, band) => !band ? p.t('Food core','Cuore') : band.source === 'ambient' ? p.t('Ambient sensor','Sensore ambiente') : p.t('External probe (oven/BBQ)','Sonda esterna (forno/BBQ)');
+const ovenLabel=(p,r)=>wired(r)?sourceName(p,{source:'temperature'}):chamberTitle(p);
 const range = (p, band) => band.low == null ? '\u2264 ' + p.temp(band.high) : p.temp(band.low) + ' \u2013 ' + p.temp(band.high);
+function chamberReadout(p,r,band) {
+  const point=reading(p,r,'ambient'), {value,fresh}=point, t=p.t.bind(p);
+  const hasHigh=finite(band?.high), hasLow=finite(band?.low);
+  const configured=hasHigh && (band.low==null || (hasLow && band.low<band.high));
+  const zone=!fresh || !finite(value)?'unavailable':!configured?'unconfigured':
+    value>band.high?'high':hasLow && value<band.low?'low':'in';
+  const status=zone==='unavailable'?readingStatus(p,point):zone==='unconfigured'?t('Reading only','Solo lettura'):
+    zone==='high'?t('Above maximum','Sopra il massimo'):zone==='low'?t('Below minimum','Sotto il minimo'):
+    hasLow?t('In range','In fascia'):t('Within limit','Entro il limite');
+  const fmt=new Intl.NumberFormat(p.language==='Italiano'?'it-IT':'en-GB',{maximumFractionDigits:3});
+  const n=v=>fmt.format(displayTemperature(v,p.unit));
+  const limits=configured?(hasLow?n(band.low)+'–':'≤ ')+n(band.high)+' °'+p.unit:'';
+  let track='';
+  if(zone!=='unavailable' && configured && hasLow){
+    const pad=(band.high-band.low)/4, min=Math.min(value,band.low)-pad, max=Math.max(value,band.high)+pad;
+    const percent=x=>(100*(x-min)/(max-min)).toFixed(2)+'%';
+    track='<span class="oven-track" aria-hidden="true" style="--lower:'+percent(band.low)+';--upper:'+percent(band.high)+';--sample:'+percent(value)+'"><i></i></span>';
+  }
+  const alert=fresh && configured && r.c.armed && (r.c.chamber_state==='high'?t('High alert','Avviso sopra limite'):
+    r.c.chamber_state==='low'?t('Low alert','Avviso sotto limite'):'');
+  return '<div class="dish-oven" data-reading="oven" data-zone="'+zone+'"><div class="oven-top"><strong>'+e(readingLabel(p,'oven'))+'</strong>'+
+    '<strong class="oven-value">'+e(p.temp(value))+'</strong></div><div class="oven-band">'+
+    (limits?'<span class="oven-limits" title="'+e(chamberSummary(p,band,p.unit))+'">'+e(limits)+'</span>':'')+
+    '<span class="oven-status">'+e(status)+'</span></div>'+track+
+    (alert?'<small class="oven-alert">'+icon('bell-outline')+' '+e(alert)+'</small>':'')+'</div>';
+}
 const badgeButton = (action, glyph, label, attrs='', text=false) => '<button type="button" data-cook-action="' + action + '" class="' + (text?'':'icon') + '" title="' + e(label) + '" aria-label="' + e(label) + '"' + attrs + '>' + icon(glyph) + (text?' '+e(label):'') + '</button>';
 const option = (value, label, selected, disabled=false) => '<option value="' + e(value) + '"' + (selected?' selected':'') + (disabled?' disabled':'') + '>' + e(label) + '</option>';
-const section = (p, key, label, content) => '<details data-section="' + e(key) + '" ' + (p.openCards?.has('undefined:'+key)?'open':'') + '><summary>' + e(label) + '</summary>' + content + '</details>';
+const section = (p, key, label, content, forceOpen=false) => '<details data-section="' + e(key) + '" ' + (forceOpen || p.openCards?.has('undefined:'+key)?'open':'') + '><summary>' + e(label) + '</summary>' + content + '</details>';
 
 export const cookingStyle = [
+  compareStyle,
   '.cook-home,.cook-form{display:grid;gap:16px;margin:18px 0;overflow-wrap:anywhere}',
   '.cook-heading,.dish-head,.dish-ops{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
   '.cook-home h2 small{font-size:14px;font-weight:400}.cook-list{display:grid;gap:0}',
   '.cook-dish{display:grid;grid-template-columns:minmax(160px,1fr) minmax(0,2.4fr);grid-template-areas:"name stats" "state actions" "more more";align-items:center;gap:7px 18px;padding:14px 0;border:0;border-bottom:1px solid var(--divider-color);border-radius:0;background:transparent}',
   '.cook-dish .dish-head{grid-area:name}.cook-dish .dish-ops{grid-area:actions}.cook-dish>p{grid-area:state;margin:0}.cook-dish .dish-stats{grid-area:stats;margin:0}.dish-stats div:first-child dd{font-size:18px;font-weight:650}',
-  '.dish-more{grid-area:more;display:flex;flex-wrap:wrap;gap:0 20px;color:var(--secondary-text-color)}.dish-more details[open]{flex:1 1 100%}.dish-more summary{font-size:13px}.dish-more .spark{max-width:740px}.cook-home .cohort button{max-width:100%;overflow-wrap:anywhere}',
+  '.dish-more{grid-area:more;display:flex;flex-wrap:wrap;gap:0 20px;color:var(--secondary-text-color);min-width:0}.dish-more details[open]{flex:1 1 100%}.dish-more summary{font-size:13px}.cook-home .cohort button{max-width:100%;overflow-wrap:anywhere}',
+  '.cook-trend{--ink:#168278;margin:8px 0 18px;max-width:820px;color:var(--primary-text-color);font-variant-numeric:tabular-nums}.cook-trend[data-trend=oven]{--ink:#c26b21}.cook-trend figcaption,.trend-legend{display:flex;align-items:baseline;gap:4px 14px;flex-wrap:wrap}.cook-trend figcaption{font-weight:600}.cook-trend figcaption strong{font-size:16px}.cook-trend figcaption small,.trend-times,.trend-axis{color:var(--secondary-text-color)}',
+  '.trend-frame{display:grid;grid-template-columns:40px minmax(0,1fr);height:112px;margin-top:8px}.trend-axis,.trend-plot{position:relative}.trend-axis span{position:absolute;right:6px;transform:translateY(-50%);font-size:12px}.trend-plot .spark{display:block;width:100%;height:100%;margin:0}.trend-plot svg line,.trend-plot svg path{vector-effect:non-scaling-stroke}.trend-gridline{stroke:var(--divider-color,#aaa);stroke-width:1}.trend-plot [data-line]{stroke:var(--ink);stroke-width:2.5;stroke-linejoin:round}.trend-plot [data-guide]{stroke:currentColor;stroke-width:1.5;stroke-dasharray:6 4}.trend-plot [data-guide=early]{stroke-dasharray:2 4}.trend-plot [data-band]{fill:var(--ink);opacity:.15}',
+  '.trend-frame{grid-template-rows:minmax(0,1fr)}.trend-plot .spark{position:absolute;inset:0}.trend-dot{position:absolute;width:6px;height:6px;border-radius:50%;background:var(--ink);transform:translate(-50%,-50%);pointer-events:none}.trend-empty{position:absolute;bottom:4px;left:4px;background:var(--card-background-color,#fff);padding:2px 6px;font-size:12px}.trend-times{display:flex;justify-content:space-between;margin-left:40px;font-size:12px}.trend-legend{margin:4px 0 0 40px;font-size:13px}.trend-key{display:inline-flex;align-items:center;gap:6px}.trend-key i{display:inline-block;width:20px;border-top:2px dashed currentColor}.trend-key .trend-reading{border-top:3px solid var(--ink)}.trend-key .trend-early{border-top-style:dotted}',
   '@media(max-width:760px){.cook-dish{grid-template-columns:minmax(0,1fr);grid-template-areas:"name" "stats" "state" "actions" "more";gap:9px}.cook-dish .dish-stats{margin:0}}',
   '.dish-head h3{margin:0;font-size:20px;font-weight:700;line-height:1.25}.dish-head>div,.cook-form label,.cook-home details{min-width:0}.dish-ops{justify-content:flex-start}',
   '.dish-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px 14px;margin:10px 0}.dish-stats dt{color:var(--secondary-text-color);font-size:12px}.dish-stats dd{margin:2px 0;font-variant-numeric:tabular-nums}',
@@ -94,7 +166,63 @@ export const cookingStyle = [
   '.early-field{display:grid;gap:6px;max-width:420px}.early-controls{display:grid;grid-template-columns:100px minmax(0,1fr);align-items:center;gap:12px}.early-controls input{width:100%;margin:0}.early-controls input[type=range]{padding:0;accent-color:var(--primary-color)}',
   '.cook-form fieldset{margin:0;padding:12px 0;border:0;border-top:1px solid var(--divider-color);min-width:0}.cook-form legend{font-weight:600}.cook-form .field{display:grid;gap:4px;align-content:start}',
   '.cook-form{max-width:760px}.cook-form .row{margin-top:8px}.cook-review{margin:0;display:grid;gap:4px}.cook-review div{display:flex;gap:12px;justify-content:space-between}.cook-review dd{margin:0;text-align:end}',
-  '@media(max-width:550px){.cook-fields{grid-template-columns:minmax(0,1fr)}.dish-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.dish-ops button:not(.icon){max-width:100%}.cook-review div{flex-wrap:wrap}.cook-form .row button{flex:1}.cook-heading{align-items:flex-start}}'
+  '@media(max-width:550px){.cook-fields{grid-template-columns:minmax(0,1fr)}.dish-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.dish-ops button:not(.icon){max-width:100%}.cook-review div{flex-wrap:wrap}.cook-form .row button{flex:1}.cook-heading{align-items:flex-start}}',
+  `.cook-dish{--dish-ink:var(--cook-series,var(--primary-color,#168278));container:active-dish / inline-size;display:block;padding:6px 10px;border:1px solid var(--divider-color,#aaa);border-top:3px solid var(--dish-ink);border-radius:6px;background:var(--ha-card-background,var(--card-background-color,#fff))}
+  .dish-grid{display:grid;grid-template-columns:minmax(0,.92fr) minmax(0,1.28fr);grid-template-areas:"name stats" "mini stats" "times state" "more actions";align-items:center;gap:3px 12px}
+  .dish-grid:has(>.dish-more details[open]){grid-template-areas:"name stats" "mini stats" "times state" "more more" "actions actions"}
+  .dish-grid>*{min-width:0}.dish-grid .dish-mini{grid-area:mini}.dish-grid .dish-readout{grid-area:stats}.dish-grid .dish-times{grid-area:times}.dish-grid .dish-condition{grid-area:state;margin:0}
+  .cook-home .cook-probe,.cook-dish .cook-probe{width:30px;grid-template-rows:62px 22px;gap:1px}
+  .cook-home .cook-probe .probe-figure,.cook-dish .cook-probe .probe-figure{width:24px;height:62px}
+  .cook-home .probe-number,.cook-dish .probe-number{font-size:17px;line-height:22px}
+  .cook-dish .dish-head{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:7px;padding-block:2px}
+  .dish-side{min-width:0}.dish-head .dish-title h3{font-size:19px;line-height:1.45}.dish-title .dish-assignment{margin-top:0}
+  .dish-readout{display:grid;grid-template-columns:minmax(88px,.65fr) minmax(0,1.6fr);align-items:center;gap:8px}
+  .dish-primary{text-align:center;font-size:12px;line-height:1.22}.dish-primary>strong{display:block;font-weight:600}.dish-primary small,.dish-primary [data-food-coverage]{font-size:12px;color:var(--secondary-text-color)}
+  .dish-instrument{display:grid;justify-items:center;align-items:end;max-width:120px;margin:auto}.dish-instrument>*{grid-area:1/1}
+  .dish-gauge{display:block;width:100%;height:auto}.dish-instrument b{font-size:20px;line-height:1.2;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .dish-side{border-inline-start:1px solid var(--divider-color,#aaa);padding-inline-start:9px}
+  .cook-dish .dish-stats{grid-template-columns:repeat(auto-fit,minmax(min(100%,94px),1fr));gap:3px 8px}
+  .cook-dish .dish-stats dd,.cook-dish .dish-stats div:first-child dd{font-size:14px;font-weight:650;margin:0}
+  .dish-side .probe-readings{font-size:13px;gap:2px 8px}.dish-side .probe-readings strong{font-size:12px}.dish-side .probe-readings details{flex-basis:100%}
+  .dish-side .probe-readings summary,.cook-dish .dish-more summary{padding:3px 0}
+  .dish-oven{--oven-tone:var(--primary-text-color);display:grid;gap:2px;margin:0 0 5px;font-variant-numeric:tabular-nums}
+  .oven-top,.oven-band{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 5px}
+  .oven-top>strong:first-child{font-size:14px;line-height:1.2}.oven-top .oven-value{font-size:24px;line-height:1.06;white-space:nowrap}
+  .oven-band{font-size:12px;line-height:1.25}.oven-limits{color:var(--secondary-text-color);white-space:nowrap}.oven-status{font-weight:650;color:var(--oven-tone)}
+  .dish-oven[data-zone=in]{--oven-tone:color-mix(in srgb,var(--success-color,#297652) 70%,var(--primary-text-color,CanvasText))}
+  .dish-oven:is([data-zone=high],[data-zone=low]){--oven-tone:color-mix(in srgb,var(--warning-color,#a45712) 65%,var(--primary-text-color,CanvasText))}
+  .dish-primary[data-reading=oven] .dish-instrument b{font-size:23px}
+  .dish-oven:is([data-zone=high],[data-zone=low]) .oven-value{color:var(--oven-tone)}
+  .dish-oven:is([data-zone=unconfigured],[data-zone=unavailable]) .oven-status,.dish-oven[data-zone=unavailable] .oven-value{color:var(--secondary-text-color)}
+  .oven-track{height:5px;position:relative;background:var(--divider-color,#aaa);margin:2px 4px 2px 0;border-radius:2px}
+  .oven-track:before{content:"";position:absolute;inset:0 calc(100% - var(--upper)) 0 var(--lower);background:var(--success-color,#297652);opacity:.65}
+  .oven-track i{position:absolute;left:var(--sample);top:50%;width:7px;height:7px;transform:translate(-50%,-50%);border-radius:50%;background:var(--primary-text-color,#202427);box-shadow:0 0 0 1.5px var(--card-background-color,#fff)}
+  .oven-alert{color:var(--secondary-text-color);line-height:1.3}.oven-alert ha-icon{--mdc-icon-size:14px}
+  .cook-dish .dish-condition,.dish-times,.dish-mini{font-size:12px;line-height:1.3}.dish-condition ha-icon{--mdc-icon-size:16px}
+  .dish-mini{--ink:var(--dish-ink);margin:0;min-width:0;color:var(--primary-text-color);font-variant-numeric:tabular-nums}
+  .dish-mini figcaption{font-weight:600}.dish-mini .trend-frame{height:34px;margin:2px 0;grid-template-columns:30px minmax(0,1fr)}
+  .dish-mini .trend-axis span,.dish-mini .trend-times{font-size:11px}.dish-mini .trend-times{margin-left:34px}.dish-mini .trend-times.single{justify-content:center}
+  .dish-mini-plot{position:absolute;inset:0;display:block;width:100%;height:100%}.dish-mini-plot [data-mini-line]{stroke:var(--ink);stroke-width:2}
+  .dish-mini-plot [data-mini-guide]{stroke:currentColor;stroke-width:1;stroke-dasharray:6 4}.dish-mini-plot [data-mini-guide=early]{stroke-dasharray:2 4}
+  .dish-mini-plot [data-mini-band]{fill:var(--ink);opacity:.15}.dish-mini .trend-dot{width:5px;height:5px}
+  .dish-times{display:flex;gap:1px 9px;flex-wrap:wrap;color:var(--secondary-text-color)}
+  .cook-dish .dish-more{gap:0 12px}.dish-more details[open]{min-width:0}
+  .cook-dish .dish-ops{gap:4px}.cook-dish .dish-ops button{min-height:34px;padding:3px 7px;font-size:13px;line-height:1.2}
+  .cook-dish .dish-ops .icon{width:34px;padding:3px}.cook-dish :is(button,summary):focus-visible{outline:2px solid currentColor;outline-offset:2px}
+  @container active-dish (max-width:510px){.dish-grid,.dish-grid:has(>.dish-more details[open]){grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);grid-template-areas:"name state" "stats stats" "mini times" "more more" "actions actions";gap:5px 8px}.dish-times{display:grid}.dish-readout{grid-template-columns:minmax(90px,1fr) minmax(0,2fr)}}
+  @container active-dish (max-width:310px){.dish-grid,.dish-grid:has(>.dish-more details[open]){grid-template-columns:minmax(0,1fr);grid-template-areas:"name" "stats" "state" "mini" "times" "more" "actions"}.dish-times{display:flex}}
+  @media(min-width:1050px){
+    @container active-dish (min-width:355px) and (max-width:510px){
+      .dish-grid,.dish-grid:has(>.dish-more details[open]){grid-template-columns:minmax(0,1.09fr) minmax(70px,.72fr) minmax(0,1.38fr)}
+      .dish-grid{grid-template-areas:"name gauge stats" "mini mini times" "state more more" "actions actions actions";gap:3px 6px}
+      .dish-grid:has(>.dish-more details[open]){grid-template-areas:"name gauge stats" "mini mini times" "state state state" "more more more" "actions actions actions"}
+      .dish-readout{display:contents}.dish-primary{grid-area:gauge}.dish-side{grid-area:stats;padding-inline-start:5px}
+      .cook-dish .dish-stats{display:grid;grid-template-columns:1fr;gap:2px;margin:1px 0}
+      .dish-stats>div{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 4px}
+      .dish-head .dish-title h3{line-height:1.28}
+    }
+  }
+  @media(pointer:coarse){.cook-dish .dish-ops button{min-height:44px}.cook-dish .dish-ops .icon{width:44px}.cook-dish summary{min-height:32px;align-content:center}}`
 ].join('');
 
 function delivery(p, r, chamber=false) {
@@ -104,48 +232,100 @@ function delivery(p, r, chamber=false) {
   const failed = outputs.some(o => ['error','unknown'].includes(o.state));
   const rows = outputs.map(o => '<div>' + e(o.label) + ': ' + e(labels[o.state] || o.state) + (o.error?' ('+e(o.error)+')':'') + (notice && ['error','unknown'].includes(o.state) ? badgeButton('retry','refresh',p.t('Retry this output','Riprova questa uscita'),idAttrs(r)+' data-stream="'+(chamber?'chamber':'primary')+'" data-notice="'+e(notice)+'" data-output="'+e(o.id)+'"'):'') + '</div>').join('');
   const title=failed?p.t('Check alert delivery','Verifica consegna avviso'):p.t('Alert delivery','Consegna avviso');
-  const source=chamber?chamberTitle(p):pointName(p,c.band?.source==='ambient'?'ambient':c.food_sensor || foods(p,r)[0]?.id);
+  const source=chamber?chamberTitle(p):c.band?p.t('Oven/BBQ','Forno/BBQ'):pointName(p,c.food_sensor || foods(p,r)[0]?.id);
   return section(p, (chamber?'chamber-delivery:':'delivery:')+r.d.id+':'+r.l.id, title+(grouped(p,r)?' · '+source:''), '<div class="delivery">'+rows+'</div>');
 }
 
 export function dishLive(p, d, l) {
-  const r = {d, l, c:d.channels[l.id]}, c = r.c, b = c.band;
+  const r = {d, l, c:d.channels[l.id]}, c = r.c;
   if (!hasDish(d,c)) return '';
+  const b=c.band, t=p.t.bind(p), started=c.started ?? d.cook?.started;
   const food=grouped(p,r)?c.food_sensor || foods(p,r)[0]?.id:'temperature';
-  const src=b?.source==='ambient'?'ambient':food;
+  const validSource=!b || (!!ovenSource(p,r) && b.source===ovenSource(p,r));
+  const src=b?b.source:food;
+  const kind=b?'oven':'food';
   const v=reading(p,r,src), recent=v.fresh, measured=v.value;
-  const label=grouped(p,r)?pointName(p,src):sourceName(p,b);
-  const condition = !c.armed ? p.t('HA alerts off','Avvisi HA spenti') : !recent ? p.t('Awaiting reading','In attesa di lettura') :
-    b ? (c.band_state === 'high' ? p.t('High alert','Avviso sopra limite') : c.band_state === 'low' ? p.t('Low alert','Avviso sotto limite') : measured > b.high || (b.low != null && measured < b.low) ? p.t('Outside range','Fuori intervallo') : p.t('Within range','In intervallo')) :
+  const label=!validSource?p.t('Oven/BBQ','Forno/BBQ'):b && wired(r)?ovenLabel(p,r):grouped(p,r)?pointName(p,src):sourceName(p,b);
+  const condition = !validSource?p.t('Edit the dish: this is not an oven sensor.','Modifica la pietanza: questo non è un sensore forno.') : !c.armed ? p.t('HA alerts off','Avvisi HA spenti') : !recent ? p.t('Awaiting reading','In attesa di lettura') :
+    b ? (c.band_state === 'high' ? p.t('High alert','Avviso sopra limite') : c.band_state === 'low' ? p.t('Low alert','Avviso sotto limite') : measured > b.high ? p.t('Above maximum','Sopra il massimo') : b.low != null && measured < b.low ? p.t('Below minimum','Sotto il minimo') : p.t('Within range','In intervallo')) :
     c.reached ? p.t('Target reached','Obiettivo raggiunto') : c.status === 'ready' ? p.t('Confirming target','Verifica obiettivo') : p.t('HA alerts on','Avvisi HA attivi');
-  const metrics = [[label, p.temp(measured)], [b?p.t('Range','Intervallo'):p.t('Target','Obiettivo'), b?range(p,b):c.target>0?p.temp(c.target):'\u2014'],
-    [p.t('Elapsed','Trascorso'),elapsed(c.started ?? d.cook?.started)], [p.t('Deadline','Scadenza'), date(p,c.expires ?? d.cook?.expires)]];
-  const trendLabel=p.t('Temperature trend','Andamento temperatura')+' / '+label;
-  const recentSamples=(d.recent || []).filter(s=>s.at>=(c.started ?? d.cook?.started ?? 0));
-  const series=recentSamples.map(s=>({at:s.at,channels:{[l.id]:{temperature:recordedPoint(s.channels[l.id],src,s.at)}}}));
-  const graph=series.some(s=>finite(s.channels[l.id].temperature))?sparkline(series,l.id,'var(--primary-color)',trendLabel):'<p>'+p.t('No recent samples','Nessun campione recente')+'</p>';
-  const details='<p>'+p.t('Started','Inizio')+': '+date(p,c.started ?? d.cook?.started)+' &middot; '+p.t('Last reading','Ultima lettura')+': '+date(p,v.epoch)+'</p>'+
+  const head=!b && hasAmbient(p,r);
+  const trendLabel=p.t('Temperature trend','Andamento temperatura')+' / '+label+(head?' + '+chamberTitle(p):'');
+  const recentSamples=(d.recent || []).filter(s=>finite(s.at) && s.at>=(started ?? 0));
+  const guide=(id,label,value)=>({id,label,value});
+  const bandGuides=band=>[guide('low',p.t('Oven minimum','Minimo forno'),band?.low),guide('high',p.t('Oven maximum','Massimo forno'),band?.high)];
+  const foodGuides=c.target>0?[guide('target',p.t('Current target','Obiettivo attuale'),c.target),
+    guide('early',p.t('Early alert','Preavviso HA'),c.armed && c.early_delta_c>0?c.target-c.early_delta_c:null)]:[];
+  const lane=(kind,id,title,refs,mini=false)=>{
+    const point=reading(p,r,id);
+    return cookTrendLane({kind,label:title,guides:refs.filter(g=>finite(g.value)),current:point.value,status:readingStatus(p,point),
+      rows:recentSamples.map(s=>({at:s.at,value:validSource?recordedPoint(s.channels?.[l.id],id,s.at):null})),
+      unit:p.unit,language:p.language,t,mini,windowStart:started,windowEnd:Math.floor(timestamp())});
+  };
+  const graph=!validSource?'':b?lane('oven',src,ovenLabel(p,r),bandGuides(b)):
+    lane('food',src,label,foodGuides)+(head?lane('oven','ambient',chamberTitle(p),bandGuides(c.chamber_band?.source==='ambient'?c.chamber_band:null)):'');
+  const details=graph+'<p>'+p.t('Started','Inizio')+': '+date(p,c.started ?? d.cook?.started)+' &middot; '+p.t('Last reading','Ultima lettura')+': '+date(p,v.epoch)+'</p>'+
+    (head && c.chamber_band?.source==='ambient' && c.chamber_band.mode==='target'?'<p>'+e(t('Oven target','Obiettivo forno')+': '+chamberSummary(p,c.chamber_band,p.unit))+'</p>':'')+
     (b?'<p>'+p.t('Alert delay','Ritardo avviso')+': '+e(b.delay)+' min &middot; '+p.t('Re-entry margin','Margine di rientro')+': '+e(delta(b.margin,p.unit))+' \u00b0'+p.unit+'</p>':'')+
-    (recent && finite(c.rate) && src==='temperature'?'<p>'+p.t('Trend','Variazione')+': '+displayTemperatureDelta(c.rate,p.unit).toFixed(1)+' \u00b0'+p.unit+'/h</p>':'')+graph;
-  return '<dl class="dish-stats">'+metrics.map(([k,v])=>'<div><dt>'+e(k)+'</dt><dd>'+e(v)+'</dd></div>').join('')+'</dl><p>'+icon(c.armed?'bell-outline':'bell-off-outline')+' '+(grouped(p,r)?e(label)+': ':'')+e(condition)+(recent?'':' &middot; '+p.t('No recent reading','Nessuna lettura recente'))+
+    (recent && finite(c.rate) && src==='temperature'?'<p>'+p.t('Trend','Variazione')+': '+displayTemperatureDelta(c.rate,p.unit).toFixed(1)+' \u00b0'+p.unit+'/h</p>':'');
+  const refs=!validSource?[]:b?bandGuides(b):foodGuides;
+  const mainValue=validSource && v.stats?foodValue(measured,p.unit):p.temp(validSource?measured:null);
+  const primary='<div class="dish-primary" data-reading="'+kind+'"><strong>'+e(readingLabel(p,kind)+(v.stats?' · '+label:''))+'</strong>'+
+    '<div class="dish-instrument">'+dishGauge(measured,ratedRange(r,src,!!b),refs,validSource && recent)+'<b>'+e(mainValue)+'</b></div>'+
+    (validSource?'<small>'+e(readingStatus(p,v))+'</small>':'')+(validSource && v.stats?'<div data-food-coverage>'+e(foodCoverage(v.stats,p.unit,t))+'</div>':'')+'</div>';
+  const metric=(label,value)=>'<div><dt>'+e(label)+'</dt><dd>'+e(value)+'</dd></div>';
+  let metrics=b?metric(t('Oven range','Intervallo forno'),range(p,b)):metric(t('HA target','Obiettivo HA'),c.target>0?p.temp(c.target):'\u2014');
+  if(!b && haEarly(p) && finite(c.early_delta_c) && c.target>0)
+    metrics+=metric(t('HA early alert','Preavviso HA'),c.armed && c.early_delta_c>0?p.temp(c.target-c.early_delta_c):t('Off','Disattivato'));
+  if(l.battery_entity && finite(c.battery) && c.battery>=0 && c.battery<=100)
+    metrics+=metric(t('Probe battery','Batteria sonda'),c.battery+'%'+(c.battery_suspect===true?t(' (suspect)',' (dato sospetto)'):''));
+  if(l.target_entity && finite(c.device_target))
+    metrics+=metric(t('Physical alarm limit','Soglia allarme fisico'),p.temp(c.device_target));
+  const secondary=groupedReadings(p,r,kind);
+  const chamber=head?chamberReadout(p,r,c.chamber_band?.source==='ambient'?c.chamber_band:null):'';
+  const instruments='<div class="dish-readout">'+primary+'<div class="dish-side">'+chamber+secondary+'<dl class="dish-stats">'+metrics+'</dl></div></div>';
+  return instruments+
+    '<p class="dish-condition">'+icon(c.armed?'bell-outline':'bell-off-outline')+' '+e(condition)+
     (c.rest?' &middot; '+p.t('Rest until','Riposo fino alle')+' '+date(p,c.rest):'')+(c.snooze?' &middot; '+p.t('Reminder at','Promemoria alle')+' '+date(p,c.snooze):'')+
     (c.stall_progress?.tracking?' &middot; '+p.t('Checking for a stall','Verifica stallo')+' '+elapsed(timestamp()-c.stall_progress.elapsed):'')+'</p>'+
-    '<div class="dish-more">'+groupedReadings(p,r)+(grouped(p,r) && !b && c.chamber_band?'<p>'+e(chamberTitle(p))+': '+e(chamberSummary(p,c.chamber_band,p.unit))+
-      ' · '+(!c.armed?p.t('HA alerts off','Avvisi HA spenti'):!reading(p,r,'ambient').fresh?p.t('Awaiting reading','In attesa di lettura'):
-        c.chamber_state==='high'?p.t('High alert','Avviso sopra limite'):c.chamber_state==='low'?p.t('Low alert','Avviso sotto limite'):p.t('Monitoring','Monitoraggio'))+'</p>':'')+
+    lane(b?'oven':'food',src,b && validSource?ovenLabel(p,r):label,refs,true)+
+    '<div class="dish-times"><span>'+e(t('Elapsed','Trascorso'))+': '+e(elapsed(started))+'</span><span>'+e(t('Deadline','Scadenza'))+': '+e(date(p,c.expires ?? d.cook?.expires))+'</span></div>'+
+    '<div class="dish-more">'+
     section(p,'trend:'+d.id+':'+l.id,trendLabel,details)+delivery(p,r)+(grouped(p,r)?delivery(p,r,true):'')+'</div>';
 }
 
 export function dishRow(p, d, l) {
   const c=d.channels[l.id], r={d,l,c}, attrs=idAttrs(r);
   if (!hasDish(d,c)) return '';
-  return '<article class="cook-dish"'+attrs+'><div class="dish-head">'+figure(r)+'<div><h3>'+e(c.name)+'</h3><small class="dish-assignment">'+e(eventName(d,c))+' &middot; '+e(assignment(p,r))+'</small></div></div>'+
+  const command=(action,glyph,label,short)=>'<button type="button" data-cook-action="'+action+'" title="'+e(label)+'" aria-label="'+e(label)+'"'+attrs+'>'+icon(glyph)+' '+e(short)+'</button>';
+  return '<article class="cook-dish"'+attrs+'><div class="dish-grid"><div class="dish-head">'+figure(r)+'<div class="dish-title"><h3>'+e(c.name)+'</h3><small class="dish-assignment">'+e(eventName(d,c))+' &middot; '+e(assignment(p,r))+'</small></div></div>'+
     dishLive(p,d,l)+'<div class="dish-ops">'+badgeButton('edit','pencil-outline',p.t('Edit dish','Modifica pietanza'),attrs)+
     badgeButton('extend','clock-plus-outline',p.t('Extend deadline','Prolunga scadenza'),attrs)+
-    (!c.band && !c.rest?badgeButton('rest','timer-outline',p.t('Removed from heat: start rest','Tolto dal calore: avvia riposo'),attrs,true):'')+
+    (!c.band && !c.rest?command('rest','timer-outline',p.t('Removed from heat: start rest','Tolto dal calore: avvia riposo'),p.t('Off heat','Tolto dal calore')):'')+
     (c.armed && c.reached && !c.band?badgeButton('snooze','alarm-snooze',p.t('Snooze reminder','Rinvia promemoria'),attrs):'')+
     (c.snooze || c.rest || (c.armed && c.reached && !c.band)?badgeButton('dismiss','bell-off-outline',p.t('Cancel reminders','Annulla promemoria'),attrs):'')+
-    badgeButton('finish-dish','check-circle-outline',p.t('Finish dish','Termina pietanza'),attrs,true)+'</div></article>';
+    badgeButton('finish-dish','check-circle-outline',p.t('Finish dish','Termina pietanza'),attrs,true)+'</div></div></article>';
+}
+
+function compareActive(p,active) {
+  const t=p.t.bind(p), end=Math.floor(timestamp());
+  const series=active.map(r=>{
+    const {d,l,c}=r, start=Math.max(c.started ?? d.cook?.started ?? 0,end-3600);
+    const samples=(d.recent || []).filter(s=>finite(s.at)&&s.at>=start&&s.at<=end);
+    const track=(id,guides)=>({guides,rows:samples.map(s=>({at:s.at,value:recordedPoint(s.channels?.[l.id],id,s.at)}))});
+    const oven=ovenSource(p,r),band=c.band || c.chamber_band,food=c.food_sensor || foods(p,r)[0]?.id;
+    const core=!c.band && food?track(food,c.target>0?[
+      {id:'target',label:t('Target','Obiettivo'),value:c.target},
+      {id:'early',label:t('Early alert','Preavviso HA'),value:c.armed && c.early_delta_c>0?c.target-c.early_delta_c:null}
+    ]:[]):null;
+    // A wired external probe represents the oven only when assigned that role.
+    const chamber=oven && (c.band?c.band.source===oven:oven==='ambient')?track(oven,band?.source===oven?[
+      {id:'low',label:t('Oven minimum','Minimo forno'),value:band.low},
+      {id:'high',label:t('Oven maximum','Massimo forno'),value:band.high}
+    ]:[]):null;
+    return {key:JSON.stringify([d.id,String(l.id)]),label:c.name+' · '+assignment(p,r),food:core,oven:chamber};
+  });
+  return comparison(series,p.compareMode,p.compareProbe,p.unit,p.language,t,end);
 }
 
 function overview(p) {
@@ -157,46 +337,50 @@ function overview(p) {
   const events=(p.data.devices||[]).filter(d=>d.cook).map(d=>{
     const dishes=active.filter(r=>r.d===d), names=[...new Set(dishes.map(r=>eventName(d,r.c)))];
     if (!names.length) names.push(d.cook.name);
-    return '<div class="cohort"><div class="dish-ops"><b>'+e(d.alias)+'</b>'+names.map(name=>badgeButton('add','plus',p.t('Add dish','Aggiungi pietanza')+': '+name,' data-device="'+e(d.id)+'" data-event="'+e(name)+'"',true)).join('')+badgeButton('finish','stop-circle-outline',p.t('Finish all on this thermometer','Termina tutte su questo termometro'),' data-device="'+e(d.id)+'"',true)+'</div></div>';
+    const attrs=' data-device="'+e(d.id)+'" data-session="'+e(session(d) ?? '')+'"';
+    return '<div class="cohort"><div class="dish-ops"><b>'+e(d.alias)+'</b>'+names.map(name=>badgeButton('add','plus',p.t('Add dish','Aggiungi pietanza')+': '+name,attrs+' data-event="'+e(name)+'"',true)).join('')+badgeButton('finish','stop-circle-outline',p.t('Finish all on this thermometer','Termina tutte su questo termometro'),attrs,true)+'</div></div>';
   }).join('');
   return '<section class="cook-home"><div class="cook-heading"><h2>'+p.t('Active dishes','Pietanze in corso')+' <small>('+active.length+')</small></h2><button class="primary" data-cook-action="new">'+icon('plus')+' '+p.t('New cook','Nuova cottura')+'</button></div>'+
-    (active.length?'<div class="cook-list">'+active.map(r=>dishRow(p,r.d,r.l)).join('')+'</div>':'<p class="muted">'+p.t('No dishes cooking.','Nessuna pietanza in cottura.')+'</p>')+
-    (events?'<div>'+events+'</div>':'')+(free.length?'<section class="probe-availability"><h3>'+p.t('Unassigned probes','Sonde non assegnate')+'</h3>'+pools+'</section>':'')+'</section>';
+    (events?'<div class="cook-cohorts">'+events+'</div>':'')+
+    (active.length?'<div class="cook-list" style="--dish-cols:'+Math.min(4,active.length<=2?active.length:Math.ceil(active.length/2))+'">'+active.map(r=>dishRow(p,r.d,r.l)).join('')+'</div>':'<p class="muted">'+p.t('No dishes cooking.','Nessuna pietanza in cottura.')+'</p>')+
+    (active.length?'<section class="cook-compare">'+compareActive(p,active)+'</section>':'')+
+    (free.length?'<section class="probe-availability"><h3>'+p.t('Unassigned probes','Sonde non assegnate')+'</h3>'+pools+'</section>':'')+'</section>';
 }
 
 const absolute = (n,u) => finite(n) ? String(round(displayTemperature(n,u))) : '';
 const delta = (n,u) => finite(n) ? String(round(displayTemperatureDelta(n,u))) : '';
+const exact = (n,u,convert=displayTemperature) => finite(n)?String(convert(n,u)):'';
 function recipeFields(p, seed, unit) {
   const b=seed.band, isBand=!!b || (!!seed.profile && !['food','target','core'].includes(seed.profile) && !(seed.target>0));
   return {dish:seed.dish_name || seed.name || '', target:seed.target>0?absolute(seed.target,unit):'', role:isBand?'band':'core',
-    source:b?.source || 'ambient', low:absolute(b?.low,unit), high:absolute(b?.high,unit), delay:b?.delay ?? 2, margin:delta(b?.margin ?? 1,unit)};
+    source:b?b.source ?? '':'ambient', originalBand:b, low:exact(b?.low,unit), high:exact(b?.high,unit), delay:b?.delay ?? 2,
+    margin:b && b.margin!==autoMargin(b.low,b.high)?exact(b.margin,unit,displayTemperatureDelta):''};
 }
 function assignSensors(p,d,r,existing=false) {
   const first=foods(p,r)[0]?.id, cfg=existing && grouped(p,r)?r.c:{};
-  d.food_sensor=d.initialFood=cfg.food_sensor || first;
+  d.food_sensor=d.initialFood=cfg.food_sensor || (!existing && policiesOn(p,r)?'first_to_target':first);
+  d.foodLimits=ratedRange(r,d.food_sensor || 'temperature');
   d.initialChamber=cfg.chamber_band || null;
   loadChamber(d,d.initialChamber);
 }
 function loadChamber(d,b) {
-  d.loadedChamber=b;d.chamberDirty=false;d.chamber_enabled=!!b;d.chamber_mode=b && b.mode!=='target'?'range':'target';
-  const display=(v,convert=displayTemperature)=>finite(v)?String(convert(v,d.unit)):'';
-  d.chamber_target=display(b?.target);d.chamber_tolerance=display(b?.tolerance,displayTemperatureDelta);
-  d.chamber_low=display(b?.low);d.chamber_high=display(b?.high);
+  d.loadedChamber=b;d.chamberDirty=false;d.chamber_enabled=!!b;d.chamber_mode=b?.mode==='target'?'target':'range';
+  d.chamber_target=exact(b?.target,d.unit);d.chamber_tolerance=exact(b?.tolerance,d.unit,displayTemperatureDelta);
+  d.chamber_low=exact(b?.low,d.unit);d.chamber_high=exact(b?.high,d.unit);
   d.chamber_delay=b?.delay ?? 2;
-  d.chamber_margin=b && b.margin!==autoMargin(b.low,b.high)?display(b.margin,displayTemperatureDelta):'';
+  d.chamber_margin=b && b.margin!==autoMargin(b.low,b.high)?exact(b.margin,d.unit,displayTemperatureDelta):'';
 }
 function restoreHistorySensors(p,d,r) {
   const seed=d.historyRecipe, original=r && sameProbe(r,seed);
   d.historyFoodMissing=false;d.historyChamberMissing=false;d.skipHistoryChamber=false;
-  if(d.role!=='core' && d.source!=='temperature')return;
   const id=seed.food_sensor;
-  if(original && foods(p,r).some(s=>s.id===id) && reading(p,r,id).fresh)d.food_sensor=id;
+  if(original && ((policiesOn(p,r) && foodPolicies.includes(id)) || (foods(p,r).some(s=>s.id===id) && reading(p,r,id).fresh)))d.food_sensor=id;
   else {d.food_sensor='';d.historyFoodMissing=true;}
   if(d.role==='core' && seed.chamber_band!=null) {
-    const b=seed.chamber_band;
-    if(original && !d.historyFoodMissing && grouped(p,r) && hasAmbient(p,r) && reading(p,r,'ambient').fresh && validArchivedChamber(b)) {
-      loadChamber(d,Object.fromEntries(bandKeys.filter(key=>b[key]!==undefined).map(key=>[key,b[key]])));
-    } else d.historyChamberMissing=true;
+    const b=archivedChamber(seed.chamber_band), limits=ratedRange(r,'ambient');
+    if(b && original && !d.historyFoodMissing && grouped(p,r) && hasAmbient(p,r) && reading(p,r,'ambient').fresh &&
+       (!limits || [b.low,b.high].every(n=>n===null || inside(n,...limits))))loadChamber(d,b);
+    else d.historyChamberMissing=true;
   }
 }
 
@@ -210,19 +394,21 @@ function makeDraft(p, seed={}, mode='new', r=null) {
     rate:delta(rule.rate ?? 1,unit), min_temp:absolute(rule.min_temp ?? 40,unit), rest_auto:c.rest_auto === true, rest_minutes:c.rest_minutes ?? '',
     expected:r ? token(r) : null, initialEarly, early_delta_c:initialEarly, prealarm:null, linked:false, error:''};
   const builtin=(p.data.presets||[]).find(x=>x.builtin && x.id===d.preset && !x.deleted);
+  // A preset describes the cook. A saved dish also records which hardware was used.
+  d.savedOvenSource=seed.band && (historyReuse || mode==='edit' || !seed.preset_id)?{value:d.source}:null;
   setEarlyLead(d,mode==='edit'?initialEarly:customEarly(p)?builtin?.early_delta_c || 0:0);
   if(mode==='add') {d.lockDevice=seed.device_id; d.expectedSession=session(p.data.devices.find(x=>x.id===d.lockDevice));}
   if(mode==='edit') d.step=2;
   const free=probes(p).filter(x=>!hasDish(x.d,x.c) && (!d.lockDevice || x.d.id===d.lockDevice));
   // A reused assignment is a preference, not permission to move a dish to another probe.
-  const best=free.find(x=>available(p,x) && (historyReuse?sameProbe(x,d):
+  const best=free.find(x=>assignable(p,x,d.role) && (historyReuse?sameProbe(x,d):
     (!d.device_id || d.device_id===x.d.id) && (!d.channel || d.channel===String(x.l.id))));
   if (!r && !best) d.channel='';
   if (!r && best) {d.device_id=best.d.id;d.channel=String(best.l.id);}
-  if (!r && best && !hasAmbient(p,best) && !historyReuse) d.source='temperature';
+  if (!r && d.role==='band' && !historyReuse && (seed.preset_id || !seed.band))d.source=ovenSource(p,best) || '';
   assignSensors(p,d,r || best,mode==='edit');
   if(historyReuse) {
-    d.historyRecipe={device_id:seed.device_id,channel:seed.channel,food_sensor:seed.food_sensor,chamber_band:seed.chamber_band};
+    d.historyRecipe={device_id:seed.device_id,channel:seed.channel,food_sensor:seed.food_sensor,chamber_band:seed.chamber_band,band:seed.band};
     restoreHistorySensors(p,d,best);
   }
   return d;
@@ -241,11 +427,15 @@ export function openCookingDraft(p, seed={}) {
 }
 
 export function renderCooking(p) {
-  if (p.data.devices?.length) {
+  if (p.data.devices?.length || p.data.capabilities || p.data.history?.length) {
     let seed;
     try {
       const raw=sessionStorage.getItem(draftKey);
-      if (raw!==null) {sessionStorage.removeItem(draftKey);seed=JSON.parse(raw);}
+      if (raw!==null) {
+        try {seed=JSON.parse(raw);} catch {sessionStorage.removeItem(draftKey);}
+        if(p.data.devices?.length || seed?.fromHistory)sessionStorage.removeItem(draftKey);
+        else seed=null;
+      }
     } catch { /* Storage is optional for the main cooking flow. */ }
     if (seed && typeof seed==='object' && !Array.isArray(seed)) p.cookingDraft=makeDraft(p,seed);
   }
@@ -285,7 +475,8 @@ function setEarlyLead(d,lead){
 }
 function earlyLimits(d){
   const target=d.target===''?NaN:Number(d.target);
-  return {min:Math.ceil((target-displayTemperatureDelta(40,d.unit))*10-1e-8)/10,max:(Math.ceil(target*10-1e-8)-1)/10};
+  const min=Math.max(target-displayTemperatureDelta(40,d.unit),d.foodLimits?displayTemperature(d.foodLimits[0],d.unit):-Infinity);
+  return {min:Math.ceil(min*10-1e-8)/10,max:(Math.ceil(target*10-1e-8)-1)/10};
 }
 function readEarlyLead(d){
   if(!d.early_enabled)return 0;
@@ -339,7 +530,6 @@ export function alarmFields(p,d,r) {
   const num=(key,attrs)=>input(d,key,'number',attrs);
   return '<fieldset><legend>'+t('Home Assistant alerts','Avvisi Home Assistant')+'</legend>'+
     toggle(d,'armed',t('Enable alerts','Attiva avvisi'))+
-    (grouped(p,r) && d.role==='core'?'<div>'+t('Food alert sensor','Sensore avvisi al cuore')+': '+e(pointName(p,d.food_sensor))+'</div>':'')+
     (d.armed?'<small>'+e(recipients(p))+'</small>':'')+
     (d.armed && d.role==='core'?(customEarly(p)?customEarlyField(p,d):haEarly(p)?field(earlyLabel(p),select('early_delta_c',
       earlySteps.map(n=>option(n,earlyLabelFor(p,d,n),d.early_delta_c===n)).join(''))):
@@ -357,7 +547,16 @@ export function alarmFields(p,d,r) {
 function settingsOf(d) {
   const number=v=>v==='' || v==null ? NaN : Number(v);
   const abs=v=>round(celsiusTemperature(number(v),d.unit)), diff=v=>round(celsiusTemperatureDelta(number(v),d.unit));
-  const band=d.role==='band'?{source:d.source,low:d.low===''?null:abs(d.low),high:abs(d.high),margin:diff(d.margin),delay:number(d.delay)}:null;
+  let band=null;
+  if(d.role==='band'){
+    const saved=d.originalBand;
+    const limit=key=>finite(saved?.[key]) && d[key]===exact(saved[key],d.unit)?saved[key]:celsiusTemperature(number(d[key]),d.unit);
+    const low=d.low===''?null:limit('low'), high=limit('high');
+    const margin=d.margin===''?autoMargin(low,high):finite(saved?.margin) && d.margin===exact(saved.margin,d.unit,displayTemperatureDelta)?
+      saved.margin:celsiusTemperatureDelta(number(d.margin),d.unit);
+    band={source:d.source,low,high,margin,delay:number(d.delay)};
+    if(saved?.mode==='target' && saved.low===low && saved.high===high)Object.assign(band,{mode:'target',target:saved.target,tolerance:saved.tolerance});
+  }
   const settings={name:d.dish.trim(),target:band||d.target===''?0:abs(d.target),armed:d.armed,band,rest_auto:d.role==='core' && d.armed && d.rest_auto,rest_minutes:d.rest_minutes===''?null:number(d.rest_minutes),
     stall:{enabled:d.armed && !band && d.stall}};
   if(settings.stall.enabled) Object.assign(settings.stall,{minutes:number(d.minutes),rate:diff(d.rate),min_temp:abs(d.min_temp)});
@@ -377,19 +576,22 @@ function chamberRule(d) {
     delay:number(d.chamber_delay),margin:d.chamber_margin===''?autoMargin(low,high):diff(d.chamber_margin)};
 }
 const bandKeys=['source','low','high','delay','margin','mode','target','tolerance'];
-function validArchivedChamber(b) {
-  if(!b || b.source!=='ambient' || !inside(b.high,-50,350) || b.high<=-50 || !inside(b.delay,0,60) ||
-    !inside(b.margin,0,10) || b.margin<=0 || (b.low!==null && (!inside(b.low,-50,350) || b.high-b.low<=2*b.margin)))return false;
-  if(b.mode===undefined)return b.target===undefined && b.tolerance===undefined;
+function archivedChamber(rule) {
+  if(rule?.source!=='ambient')return null;
+  const b={low:null,delay:2,margin:autoMargin(rule.low,rule.high),
+    ...Object.fromEntries(bandKeys.filter(key=>rule[key]!==undefined).map(key=>[key,rule[key]]))};
+  if(!inside(b.high,-50,350) || !inside(b.delay,0,60) ||
+    !inside(b.margin,0,10) || b.margin<=0 || (b.low!==null && (!inside(b.low,-50,350) || b.high-b.low<=2*b.margin)))return null;
+  if(b.mode===undefined)return b.target===undefined && b.tolerance===undefined?b:null;
   return b.mode==='target' && finite(b.target) && finite(b.tolerance) && b.tolerance>0 && finite(b.low) &&
-    Math.abs(b.low-(b.target-b.tolerance))<=1.000001e-6 && Math.abs(b.high-(b.target+b.tolerance))<=1.000001e-6;
+    Math.abs(b.low-(b.target-b.tolerance))<=1.000001e-6 && Math.abs(b.high-(b.target+b.tolerance))<=1.000001e-6?b:null;
 }
 const sameBand=(a,b)=>a===b || !!a && !!b && bandKeys.every(k=>a[k]===b[k]);
 function sensorPatch(p,d,r) {
   const patch={};
   if(!grouped(p,r))return patch;
   const baseline=d.mode==='edit'?d.initialFood:foods(p,r)[0]?.id;
-  if((d.role==='core' || d.source==='temperature') && d.food_sensor!==baseline)patch.food_sensor=d.food_sensor;
+  if(d.role==='core' && (d.food_sensor!==baseline || (d.mode!=='edit' && policiesOn(p,r))))patch.food_sensor=d.food_sensor;
   const chamber=chamberRule(d);
   if(!sameBand(chamber,d.initialChamber))patch.chamber_band=chamber;
   return patch;
@@ -401,15 +603,25 @@ function validate(p,d) {
   if(!d.dish.trim() || d.dish.trim().length>100 || !d.event.trim() || d.event.trim().length>100) return t('Enter the cook and dish names (1–100 characters).','Inserisci i nomi di cottura e pietanza (1–100 caratteri).');
   if(!r || (d.mode!=='edit' && (hasDish(r.d,r.c) || !available(p,r)))) return t('Choose a free probe with a recent reading.','Scegli una sonda libera con una lettura recente.');
   const s=settingsOf(d), b=s.band;
-  const id=b?.source==='ambient'?'ambient':d.food_sensor;
-  if(id!=='ambient' && d.historyFoodMissing && !d.food_sensor)return t('Choose a food point to replace the unavailable history selection.','Scegli un punto al cuore al posto della selezione dello storico non disponibile.');
-  if(!points(p,r).some(s=>s.id===id) || (b && !['temperature','ambient'].includes(b.source))) return t('Select a supported sensor.','Seleziona un sensore disponibile.');
-  if((d.mode!=='edit' || d.food_sensor!==d.initialFood) && !reading(p,r,id).fresh) return t('The selected sensor has no recent reading.','Il sensore selezionato non ha letture recenti.');
+  const fixed=ovenSource(p,r),id=b?fixed:d.food_sensor;
+  const policy=!b && policiesOn(p,r) && foodPolicies.includes(id);
+  if(b && (!fixed || fixed!==b.source))return invalidOven(p,r);
+  if(!b && d.historyFoodMissing && !d.food_sensor)return t('Choose a food point to replace the unavailable history selection.','Scegli un punto al cuore al posto della selezione dello storico non disponibile.');
+  if((!policy && !points(p,r).some(s=>s.id===id)) || (b && !['temperature','ambient'].includes(b.source))) return t('Select a supported sensor.','Seleziona un sensore disponibile.');
+  const needsFresh=b || d.mode!=='edit' || d.food_sensor!==d.initialFood || (d.armed && !d.initial?.armed);
+  if(needsFresh && (!policy || d.armed) && !reading(p,r,id).fresh) return policy && id==='food_mean'?
+    t('The mean needs four fresh food points to enable alerts.','Per attivare gli avvisi sulla media servono quattro punti aggiornati della pietanza.'):
+    t('The selected sensor has no recent reading within its range.','Il sensore selezionato non ha letture recenti nel suo campo di misura.');
   const chamber=chamberRule(d);
   if(!b && d.historyChamberMissing && !chamber && !d.skipHistoryChamber)return t('Set new chamber limits or confirm reuse without them.','Imposta nuovi limiti camera o conferma il riutilizzo senza di essi.');
-  if(!grouped(p,r) && (chamber || d.food_sensor!==d.initialFood || d.initialChamber))return t('Probe settings changed. Reopen this form.','La configurazione della sonda è cambiata. Riapri il modulo.');
+  if(!grouped(p,r) && (chamber || (!b && d.food_sensor!==d.initialFood) || d.initialChamber))return t('Probe settings changed. Reopen this form.','La configurazione della sonda è cambiata. Riapri il modulo.');
+  const limits=ratedRange(r,id,!!b);
+  if(limits && (b?[d.low,d.high]:[d.target]).some(v=>v!=='' && !inside(Number(v),...limits.map(n=>displayTemperature(n,d.unit)))))
+    return rangeIssue(p,d.unit,limits,b?ovenLabel(p,r):coreTitle(p));
   if(chamber) {
     if(!hasAmbient(p,r))return t('No chamber sensor on this probe.','Nessun sensore camera su questa sonda.');
+    const limits=ratedRange(r,'ambient');
+    if(limits && [chamber.low,chamber.high].some(v=>finite(v) && !inside(v,...limits)))return rangeIssue(p,d.unit,limits,chamberTitle(p));
     if(chamber!==d.loadedChamber && (!inside(chamber.low,-50,350) || !inside(chamber.high,-50,350) || chamber.low>=chamber.high))
       return t('Enter both chamber limits, or a target and a positive tolerance.','Inserisci entrambi i limiti camera oppure un obiettivo e una tolleranza positiva.');
     if(chamber!==d.loadedChamber && (!inside(chamber.delay,0,60) || !inside(chamber.margin,0,10) || chamber.margin<=0 || 2*chamber.margin>=chamber.high-chamber.low))
@@ -419,48 +631,72 @@ function validate(p,d) {
   if(!validChoice(p,d,r)) return staleAlarm(p);
   if(!b && d.armed && customEarly(p) && d.early_enabled && !(d.early_delta_c>0 && d.early_delta_c<=40))return t('Choose a valid temperature below the food target.','Scegli una temperatura di preavviso valida, inferiore all’obiettivo al cuore.');
   if(!b && d.armed && !customEarly(p) && d.early_delta_c!==d.initialEarly && (!haEarly(p) || !earlySteps.includes(d.early_delta_c))) return t('HA early alert unavailable. Reopen the form.','Preavviso HA non disponibile. Riapri il modulo.');
+  if(!b && d.armed && limits && d.early_delta_c>0 && s.target-d.early_delta_c<limits[0])return rangeIssue(p,d.unit,limits,earlyLabel(p));
   if(!inside(s.target,0,350) || (!b && d.armed && s.target<=0)) return t('Enter a valid food target.','Inserisci un obiettivo al cuore valido.');
-  if(b && (!inside(b.high,-50,350) || b.high<=-50 || (b.low!==null && (!inside(b.low,-50,350) || b.low>=b.high)))) return t('Enter the limits for this process.','Inserisci i limiti di temperatura per questo processo.');
+  if(b && (!inside(b.high,-50,350) || (b.low!==null && (!inside(b.low,-50,350) || b.low>=b.high)))) return t('Enter the limits for this process.','Inserisci i limiti di temperatura per questo processo.');
   if(b && (!inside(b.delay,0,60) || !inside(b.margin,0,10) || b.margin<=0 || (b.low!==null && 2*b.margin>=b.high-b.low))) return t('Check delay and re-entry margin.','Verifica ritardo e margine di rientro.');
   if(s.stall.enabled && (!inside(s.stall.minutes,5,180) || !inside(s.stall.rate,.1,10) || !inside(s.stall.min_temp,0,150))) return t('Check the stall settings.','Verifica le impostazioni dello stallo.');
   if(s.rest_minutes!==null && !inside(s.rest_minutes,0,1440) || s.rest_auto && !(s.rest_minutes ?? restDefault(p))) return t('Enter a valid rest duration.','Inserisci una durata di riposo valida.');
   if(d.mode!=='edit' && !inside(Number(d.hours),1,48)) return t('Choose a deadline from 1 to 48 hours.','Scegli una scadenza tra 1 e 48 ore.');
   return '';
 }
+function rangeIssue(p,unit,limits,label) {
+  return label+': '+p.t('use a temperature between','usa una temperatura tra')+' '+formatTemperature(limits[0],unit)+' '+p.t('and','e')+' '+formatTemperature(limits[1],unit)+'.';
+}
+function invalidOven(p,r) {
+  return ovenSource(p,r)?p.t('The saved oven reading does not match this probe. Confirm the new reading or choose another probe.',
+    'La lettura forno salvata non corrisponde a questa sonda. Conferma la nuova lettura o scegli un’altra sonda.'):
+    p.t('Choose a probe with an external head, or IHT-2PB external probe 1 or 2.','Scegli una sonda con testa esterna oppure Esterna 1 o Esterna 2 di IHT-2PB.');
+}
+const bounds=(limits,unit)=>limits?' min="'+displayTemperature(limits[0],unit)+'" max="'+displayTemperature(limits[1],unit)+'"':'';
 
 function assignmentFields(p,d,r) {
   const t=p.t.bind(p), free=probes(p).filter(x=>!hasDish(x.d,x.c) && (!d.lockDevice || x.d.id===d.lockDevice));
-  const choices=option('',t('Select a probe','Seleziona una sonda'),!r) + free.map(x=>option(JSON.stringify([x.d.id,String(x.l.id)]),assignment(p,x)+(available(p,x)?'':' (offline)'),sameProbe(x,d),!available(p,x))).join('');
+  const oven=d.role==='band', fixed=ovenSource(p,r);
+  const choices=option('',t('Select a probe','Seleziona una sonda'),!r) + free.map(x=>{
+    const ready=assignable(p,x,d.role),note=ready?'':oven && !ovenSource(p,x)?t('food only','solo pietanza'):t('no recent reading','senza lettura recente');
+    return option(JSON.stringify([x.d.id,String(x.l.id)]),assignment(p,x)+(note?' ('+note+')':''),sameProbe(x,d),!ready);
+  }).join('');
   const food=foods(p,r);
-  const dual=grouped(p,r) && hasAmbient(p,r) && food.length>0;
-  const missing=!food.some(s=>s.id===d.food_sensor);
-  const selector=food.length && (food.length>1 || missing)?field(t('Food target and alert sensor','Sensore obiettivo e avvisi al cuore'),select('food_sensor',
+  const policy=policiesOn(p,r), explicit=food.some(s=>s.id===d.food_sensor), missing=!explicit && !(policy && foodPolicies.includes(d.food_sensor));
+  const value=policy && foodPolicies.includes(d.food_sensor)?reading(p,r,d.food_sensor):null;
+  const selector=policy?field(t('Notify me','Quando avvisarmi'),select('food_policy',
+    (!foodPolicies.includes(d.food_sensor)?option(explicit?d.food_sensor:'',explicit?pointName(p,d.food_sensor)+' · '+t('saved point','punto salvato'):t('Select a criterion','Scegli un criterio'),true):'')+
+    foodPolicies.map(id=>option(id,policyText(p,id),d.food_sensor===id)).join('')))+
+    (value?'<small data-food-policy-reading>'+e(pointName(p,d.food_sensor))+': '+e(foodValue(value.value,d.unit))+' · '+e(foodCoverage(value.stats,d.unit,t))+'</small>':''):
+    food.length>1?section(p,'food-point',t('Food sensing point','Punto di misura della pietanza'),field(t('Point used','Punto utilizzato'),select('food_sensor',
     (missing?option('',t('Choose a food point','Scegli un punto al cuore'),true):'')+food.map(s=>{
       const v=reading(p,r,s.id);
       return option(s.id,pointName(p,s.id)+' · '+p.temp(v.value)+' · '+readingStatus(p,v),d.food_sensor===s.id);
-    }).join(''))):'';
-  return '<fieldset><legend>'+t('Probe and role','Sonda e ruolo')+'</legend><div class="cook-fields">'+(d.mode==='edit'?'<p>'+e(assignment(p,r))+'</p>':field(t('Assigned probe','Sonda assegnata'),select('assignment',choices)))+
-    field(t('Role','Ruolo'),select('role',option('core',dual?t('Food (core and chamber)','Pietanza (cuore e camera)'):t('Food core target','Obiettivo al cuore'),d.role==='core')+
-      option('band',dual?t('Chamber / smoking only','Solo camera / affumicatura'):t('Chamber / smoke range','Intervallo camera / affumicatura'),d.role==='band'))) +
-    ((d.role==='core' || d.source==='temperature')?selector:'')+
-    (d.role==='core'?field(t('Food target','Obiettivo al cuore')+' (\u00b0'+d.unit+')',input(d,'target','number','step="any" min="'+absolute(0,d.unit)+'" max="'+absolute(350,d.unit)+'"')):
-      field(t('Reading source','Sorgente lettura'),select('source',option('temperature',t('Dedicated probe','Sonda dedicata'),d.source==='temperature')+option('ambient',t('Ambient sensor','Sensore ambiente'),d.source==='ambient',!hasAmbient(p,r))))+
-      field(t('Lower limit (optional)','Limite minimo (facoltativo)')+' (\u00b0'+d.unit+')',input(d,'low','number','step="any"'))+
-      field(t('Upper limit','Limite massimo')+' (\u00b0'+d.unit+')',input(d,'high','number','step="any"'))+
-      field(t('Alert delay (min)','Ritardo avviso (min)'),input(d,'delay','number','step="any" min="0" max="60"'))+
-      field(t('Re-entry margin','Margine di rientro')+' (\u00b0'+d.unit+')',input(d,'margin','number','step="any"')))+'</div></fieldset>';
+    }).join(''))),missing):food.length===1 && missing?badgeButton('use-food','check',t('Use','Usa')+' '+pointName(p,food[0].id),'',true):'';
+  const problem=oven && (!fixed || !ovenReady(p,r) || fixed!==d.source);
+  const suggestions=problem?free.filter(x=>ovenReady(p,x)).map(x=>assignment(p,x)).join('; '):'';
+  const limits=ratedRange(r,oven?fixed:d.food_sensor,oven);
+  return '<fieldset><legend>'+t('Probe','Sonda')+'</legend><div class="cook-fields">'+(d.mode==='edit'?'<p>'+e(assignment(p,r))+'</p>':field(t('Assigned probe','Sonda assegnata'),select('assignment',choices)))+
+    ((fixed || oven || !r)?field(t('What are you monitoring?','Cosa vuoi monitorare?'),select('role',option('core',t('Food','Pietanza'),!oven)+
+      option('band',t('Oven/BBQ only','Solo forno/BBQ'),oven,!!r && !fixed))):'')+
+    (!oven?field(t('Food core target','Obiettivo al cuore')+' (°'+d.unit+')',input(d,'target','number','step="any"'+bounds([Math.max(0,limits?.[0] ?? 0),limits?.[1] ?? 350],d.unit)))+selector:
+      field(t('Minimum (optional)','Minimo (facoltativo)')+' (°'+d.unit+')',input(d,'low','number','step="any"'+bounds(limits,d.unit)))+
+      field(t('Maximum','Massimo')+' (°'+d.unit+')',input(d,'high','number','step="any"'+bounds(limits,d.unit))))+'</div>'+
+    (problem?'<p role="status">'+(!fixed || fixed!==d.source?invalidOven(p,r):t('No recent oven/BBQ reading.','Nessuna lettura recente del forno/BBQ.'))+'</p>'+
+      (fixed && fixed!==d.source && ovenReady(p,r)?badgeButton('use-oven','check',t('Use','Usa')+' '+ovenLabel(p,r),'',true):'')+
+      '<p>'+e(suggestions?t('Available probes: ','Sonde disponibili: ')+suggestions:t('No compatible free probe is online.','Nessuna sonda compatibile libera e online.'))+'</p>':'')+
+    (oven && fixed==='ambient' && ['int14bw','int12bw'].includes(modelKey(r))?'<p>'+t('Insert the tip into the food past the mark; keep the head outside.','Punta nella pietanza oltre la tacca, testa all’esterno.')+'</p>':'')+
+    (oven?section(p,'oven-options',t('Oven alert options','Opzioni avviso forno'),field(t('Alert delay (min)','Ritardo avviso (min)'),input(d,'delay','number','step="any" min="0" max="60"'))+
+      field(t('Re-entry margin','Margine di rientro')+' (°'+d.unit+')',input(d,'margin','number','step="any" placeholder="'+t('Automatic','Automatico')+'"'))):'')+'</fieldset>';
 }
 
 function chamberFields(p,d,r) {
-  if(d.role!=='core' || !grouped(p,r) || !hasAmbient(p,r))return '';
+  if(d.role!=='core' || !grouped(p,r))return '';
   const t=p.t.bind(p), u=' (°'+d.unit+')';
-  const num=(key,label)=>field(label,input(d,'chamber_'+key,'number','step="any"'));
-  return '<fieldset><legend>'+chamberTitle(p)+'</legend>'+toggle(d,'chamber_enabled',t('Monitor chamber temperature','Monitora la temperatura della camera'))+
-    (d.chamber_enabled?'<div class="cook-fields">'+field(t('Monitoring mode','Modalità monitoraggio'),select('chamber_mode',
-      option('target',t('Target ± tolerance','Obiettivo ± tolleranza'),d.chamber_mode==='target')+
-      option('range',t('Low / high limits','Limite minimo e massimo'),d.chamber_mode==='range')))+
+  if(!hasAmbient(p,r))return d.chamber_enabled?'<fieldset>'+toggle(d,'chamber_enabled',t('Keep saved oven range (sensor unavailable)','Mantieni l’intervallo forno salvato (sensore non disponibile)'))+'</fieldset>':'';
+  const num=(key,label)=>field(label,input(d,'chamber_'+key,'number','step="any"'+(['target','low','high'].includes(key)?bounds(ratedRange(r,'ambient'),d.unit):'')));
+  return '<fieldset>'+toggle(d,'chamber_enabled',d.armed?t('Alert me if the oven/BBQ goes outside the range','Avvisami se il forno/BBQ esce dall’intervallo'):
+    t('Monitor the oven/BBQ temperature range','Monitora l’intervallo di temperatura del forno/BBQ'))+
+    (d.chamber_enabled?'<div class="cook-fields">'+field(t('Oven/BBQ limits','Limiti forno/BBQ'),select('chamber_mode',
+      option('range',t('Min / Max','Min / Max'),d.chamber_mode==='range')+option('target',t('Target ± tolerance','Obiettivo ± tolleranza'),d.chamber_mode==='target')))+
       (d.chamber_mode==='target'?num('target',t('Chamber monitoring target','Obiettivo di monitoraggio camera')+u)+num('tolerance',t('Tolerance ±','Tolleranza ±')+u):
-        num('low',t('Lower limit','Limite minimo')+u)+num('high',t('Upper limit','Limite massimo')+u))+
+        num('low',t('Minimum','Minimo')+u)+num('high',t('Maximum','Massimo')+u))+
       '</div>'+section(p,'chamber-options',t('Chamber alerts: options','Avvisi camera: opzioni'),'<div class="cook-fields">'+
         num('delay',t('Alert delay (min)','Ritardo avviso (min)'))+field(t('Re-entry margin','Margine di rientro')+u,
           input(d,'chamber_margin','number','step="any" placeholder="'+t('Automatic','Automatico')+'"'))+'</div>'):'')+'</fieldset>';
@@ -474,9 +710,10 @@ function chamberSummary(p,b,unit) {
   return b.mode==='target'?temp(b.target)+' ± '+displayTemperatureDelta(b.tolerance,unit)+' °'+unit+' ('+limits+')':limits;
 }
 function reviewedSensors(p,d,r) {
+  if(d.role==='band' && !grouped(p,r))return JSON.stringify([modelKey(r),ovenSource(p,r),d.source==='ambient'?r?.l.ambient_entity:r?.l.entity]);
   if(!grouped(p,r))return '';
-  const id=d.role==='band' && d.source==='ambient'?'ambient':d.food_sensor;
-  return JSON.stringify(points(p,r).filter(s=>s.id===id || (d.role==='core' && d.chamber_enabled && s.id==='ambient')).map(s=>[s.id,s.entity]));
+  const id=d.role==='band'?ovenSource(p,r):d.food_sensor;
+  return JSON.stringify(points(p,r).filter(s=>s.id===id || (foodPolicies.includes(id) && /^food_[1-4]$/.test(s.id)) || (d.role==='core' && d.chamber_enabled && s.id==='ambient')).map(s=>[s.id,s.entity]));
 }
 function renderForm(p,d) {
   const r=probes(p).find(x=>sameProbe(x,d)), t=p.t.bind(p), editing=d.mode==='edit', adding=d.mode==='add';
@@ -501,8 +738,10 @@ function renderForm(p,d) {
     const s=settingsOf(d), fmt=n=>formatTemperature(n,unit), b=s.band;
     const values=[[t('Cook','Cottura'),d.event],[t('Food or phase','Pietanza o fase'),d.dish],[t('Probe','Sonda'),r?assignment(p,r):'\u2014'],[sourceName(p,b),b?(b.low==null?'\u2264 '+fmt(b.high):fmt(b.low)+' \u2013 '+fmt(b.high)):s.target>0?fmt(s.target):'\u2014'],
       [t('HA alerts','Avvisi HA'),s.armed?recipients(p):t('Off','Spenti')],[t('Deadline','Scadenza'),d.hours+' h / '+date(p,timestamp()+Number(d.hours)*3600)]];
-    if(grouped(p,r))values[3][0]=b?pointName(p,b.source==='ambient'?'ambient':d.food_sensor)+' · '+t('range','intervallo'):
+    if(b)values[3]=[ovenLabel(p,r)+' · '+t('range','intervallo'),chamberSummary(p,b,unit)];
+    else if(grouped(p,r))values[3][0]=
       pointName(p,d.food_sensor)+' · '+t('food target','obiettivo al cuore');
+    if(!b && foodPolicies.includes(d.food_sensor))values.push([t('Notify me','Quando avvisarmi'),policyText(p,d.food_sensor)]);
     const chamber=chamberRule(d);
     if(grouped(p,r) && chamber)values.push([chamberTitle(p)+' · '+t('monitoring','monitoraggio'),chamberSummary(p,chamber,unit)]);
     if(!b && s.armed && haEarly(p)) values.push([earlyLabel(p)+(grouped(p,r)?' · '+pointName(p,d.food_sensor):''),d.early_delta_c?earlyLabelFor(p,d,d.early_delta_c)+' / '+t('Alert at','Avviso a')+' '+fmt(s.target-d.early_delta_c):earlyLabelFor(p,d,0)]);
@@ -512,7 +751,7 @@ function renderForm(p,d) {
   }
   if(d.historyRecipe && d.step<3) {
     if(!r)content+='<p role="status">'+t('The recorded probe is unavailable. Select a free probe.','La sonda dello storico non è disponibile. Scegli una sonda libera.')+'</p>';
-    if(d.historyFoodMissing && !d.food_sensor && (d.role==='core' || d.source==='temperature')) {
+    if(d.historyFoodMissing && !d.food_sensor && d.role==='core') {
       const id=d.historyRecipe.food_sensor;
       content+='<p role="status">'+(id?e(pointName(p,id))+': '+t('recorded point unavailable.','punto dello storico non disponibile.'):
         t('No food point was recorded.','Lo storico non indica un punto al cuore.'))+' '+t('Choose a food point.','Scegli un punto al cuore.')+'</p>';
@@ -583,7 +822,7 @@ function fail(p,message) {
 }
 function changeField(p,d,el,displayed) {
   if(p.cookingPending || p.cookingDraft!==d || el.disabled) return;
-  const key=el.hasAttribute('data-early-slider')?'early_temp':el.dataset.draft;
+  const key=el.hasAttribute('data-early-slider')?'early_temp':el.dataset.draft==='food_policy'?'food_sensor':el.dataset.draft;
   const compatible=physicalRaw(d.early_delta_c)!==null, linked=d.linked;
   d.error='';
   if(key==='prealarm' || key==='linked') {
@@ -616,6 +855,7 @@ function changeField(p,d,el,displayed) {
   } else if(key==='preset') {
     const preset=(p.data.presets || []).find(x=>x.id===el.value && !x.deleted);
     d.preset=el.value;
+    d.savedOvenSource=null;d.historyRecipe=null;d.historyFoodMissing=false;d.historyChamberMissing=false;
     Object.assign(d,recipeFields(p,preset ? {...preset,name:presetName(p,preset)} : {},d.unit));
     if(customEarly(p))setEarlyLead(d,preset?.builtin?preset.early_delta_c || 0:0);
     if(preset && !d.event.trim()) d.event=presetName(p,preset);
@@ -648,7 +888,8 @@ function changeField(p,d,el,displayed) {
   if(['assignment','preset','role','food_sensor'].includes(key)) {
     d.prealarm=null; d.linked=false;
     const r=probes(p).find(x=>sameProbe(x,d));
-    if(!hasAmbient(p,r) && !d.historyRecipe) d.source='temperature';
+    if(key==='role')d.savedOvenSource=null;
+    if(d.role==='band')d.source=d.savedOvenSource?d.savedOvenSource.value:ovenSource(p,r) || '';
     if(key==='assignment' || key==='preset') {
       assignSensors(p,d,r);
       if(d.historyRecipe)restoreHistorySensors(p,d,r);
@@ -665,15 +906,20 @@ function changeField(p,d,el,displayed) {
 function handle(p,el,rendered) {
   if(p.cookingPending) return;
   const a=el.dataset.cookAction, d=p.cookingDraft, all=probes(p);
-  const old=rendered.find(x=>x.d.id===el.dataset.device && String(x.l.id)===el.dataset.probe);
-  const r=old ? all.find(x=>sameProbe(x,token(old))) : d && all.find(x=>sameProbe(x,d));
+  const old=rendered.find(x=>x.device_id===el.dataset.device && x.channel===el.dataset.probe);
+  const r=old ? all.find(x=>sameProbe(x,old)) : d && all.find(x=>sameProbe(x,d));
   const device=p.data.devices.find(x=>x.id===el.dataset.device);
   const t=p.t.bind(p), stale=()=>fail(p,t('This dish has changed. Reopen it.','La pietanza è cambiata. Riaprila dalla lista.'));
-  if(old && (!sameToken(r,token(old)) || !hasDish(r.d,r.c))) return stale();
+  if((a==='add' || a==='finish') && (!device?.cook || el.dataset.session!==String(session(device) ?? '')))return stale();
+  if(old && (!sameToken(r,old) || !hasDish(r.d,r.c))) return stale();
   if(d?.expected && (!sameToken(r,d.expected) || !hasDish(r.d,r.c)) && !['cancel','back'].includes(a)) return stale();
   if(a==='new') return openCookingDraft(p);
   if(a==='cancel') {p.cookingDraft=null;p.render(true);return;}
-  if(a==='edit' || a==='edit-rest') {if(r) p.cookingDraft=editDraft(p,r);}
+  if(a==='use-oven' && d?.role==='band' && ovenReady(p,r)) {
+    d.source=ovenSource(p,r);d.savedOvenSource={value:d.source};d.error='';
+  } else if(a==='use-food' && d?.role==='core' && foods(p,r).length===1) {
+    d.food_sensor=foods(p,r)[0].id;d.error='';
+  } else if(a==='edit' || a==='edit-rest') {if(r) p.cookingDraft=editDraft(p,r);}
   else if(a==='add') {
     if(!device?.cook) return stale();
     p.cookingDraft=makeDraft(p,{device_id:device.id,cook_name:el.dataset.event},'add');
@@ -740,9 +986,21 @@ export function bindCooking(p) {
   const root=p.shadowRoot, d=p.cookingDraft, rendered=probes(p);
   const r=d && rendered.find(x=>sameProbe(x,d)), control=r && controlFor(p,d,r);
   const displayed=control && {...token(r),entity:control.entity,observed:control.raw};
+  const expected=rendered.map(token);
   root.querySelectorAll('[data-cook-action]').forEach(el=>{
-    el.disabled=!!p.cookingPending; el.onclick=()=>handle(p,el,rendered);
+    el.disabled=!!p.cookingPending; el.onclick=()=>handle(p,el,expected);
   });
+  const compare=root.querySelector('.cook-compare');
+  if(compare)compare.onclick=event=>{
+    const button=event.target.closest('button');
+    if(!button || !compare.contains(button))return;
+    const {compareMode:mode,compareProbe:key}=button.dataset;
+    if(mode)p.compareMode=mode;
+    else if(key)p.compareProbe=p.compareProbe===key?null:key;
+    else return;
+    compare.innerHTML=compareActive(p,probes(p).filter(r=>hasDish(r.d,r.c)));
+    [...compare.querySelectorAll('button')].find(b=>mode?b.dataset.compareMode===mode:b.dataset.compareProbe===key)?.focus({preventScroll:true});
+  };
   bindDraftInputs(root,p,d,displayed);
   const advanced=root.querySelector('[data-section="stall-advanced"]');
   if(advanced) advanced.ontoggle=()=>{d.advanced=advanced.open;};

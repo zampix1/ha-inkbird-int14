@@ -14,6 +14,7 @@ if data is None:
     e.data["preset"] = {"name":"Tomahawk", "target":47}
     e.initialize_presets()
     e.change_preset("preset_save", {"name":"Medium Steak", "target":63})
+    e.change_preset("preset_save", {"name":"Forno di casa", "profile":"chamber", "target":0, "band":{"source":"temperature", "low":90, "high":110, "delay":3, "margin":2}})
 if action:
     e.change_preset(action, payload)
 print(json.dumps([e.data, e.snapshot({}, 1)]))
@@ -76,13 +77,19 @@ test('preset library: bilingual library and wizard groups, personal edits, trash
     assert.deepEqual(await foodLabels(),['Brisket','Pollo','Bistecca a cottura media','Costine di maiale','Salmone']);
     const personalSteak=await item('Medium Steak').getAttribute('data-library-id');
     assert.notEqual(personalSteak,'food-steak');
-    const initialPersonal=['legacy-custom',personalSteak];
+    const oldOvenId=await item('Forno di casa').getAttribute('data-library-id');
+    const initialPersonal=['legacy-custom',personalSteak,oldOvenId];
     assert.deepEqual(await libraryGroups(),expectedGroups('Italiano',initialPersonal));
     await inLanguage('English');
     assert.deepEqual(await libraryGroups(),expectedGroups('English',initialPersonal));
     assert.deepEqual(await foodLabels(),['Beef Brisket','Chicken','Medium Steak','Pork Ribs','Salmon']);
     await inLanguage('Italiano');
     assert.equal(await item('Medium Steak').getAttribute('data-library-id'),personalSteak);
+    assert.equal(JSON.stringify(data.presets),original);
+    assert.deepEqual(commands,[]);
+    await act('edit',item('Forno di casa'));
+    assert.equal(await field('source').count(),0);
+    await act('cancel');
     assert.equal(JSON.stringify(data.presets),original);
     assert.deepEqual(commands,[]);
     await act('new');
@@ -121,12 +128,14 @@ test('preset library: bilingual library and wizard groups, personal edits, trash
     await field('name').fill('Camera <test>');
     await field('high').fill('212');
     await field('low').fill('176');
+    assert.equal(await field('source').count(),0);
+    assert.equal(await field('delay').isVisible(),false);
+    await page.getByText('Opzioni avviso',{exact:true}).click();
     await field('margin').fill('3.6');
     await field('delay').fill('4');
-    await field('source').selectOption('temperature');
     await act('save-as');
     await item('Camera <test>').waitFor();
-    const processBand={source:'temperature',low:80,high:100,delay:4,margin:2};
+    const processBand={source:'ambient',low:80,high:100,delay:4,margin:2};
     assert.deepEqual(data.presets.find(p=>p.name==='Camera <test>').band,processBand);
     const camera=await item('Camera <test>').getAttribute('data-library-id');
     const activePersonal=[...initialPersonal,id,cenaB,camera];

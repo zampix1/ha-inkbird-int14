@@ -1,6 +1,8 @@
-# Inkbird Cook Control 1.4.0
+# Inkbird Cook Control
 
-[Scarica lo ZIP di Cook Control 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
+[ZIP Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
+
+Le istruzioni di installazione riguardano **Cook Control 1.4.1**. Lo ZIP contiene la dashboard e il backend Cook Control, non i driver INT o IHT.
 
 Cook Control aggiunge a Home Assistant una plancia e un backend facoltativi per
 i termometri Inkbird supportati. Prima verifica che il termometro
@@ -22,12 +24,39 @@ Gli avvisi HA e gli allarmi fisici sono distinti. Cambiare l'obiettivo della
 cottura non programma il termometro o il suo cicalino. Una modifica esplicita di
 calibrazione o connessione può invece influire sulle letture usate da HA.
 
+## Quale lettura usare?
+
+**Se hai installato lo ZIP 1.4.0**, la scheda per il solo forno chiede la **Sorgente lettura**. **Sensore ambiente** è la testa esposta della sonda wireless selezionata. **Sonda dedicata** usa invece la lettura principale della sonda che hai già scelto: non seleziona una seconda sonda. Usa questa opzione con una **sonda esterna cablata** dell’IHT-2PB posizionata nel forno. Non usare la punta di una sonda wireless per misurare l’aria.
+
+**Nella 1.4.1**, apri **Nuova cottura** o modifica una pietanza. Scegli la sonda assegnata; se può svolgere entrambi i ruoli, la domanda è **Cosa vuoi monitorare?**
+
+| Cosa ti interessa | Cosa scegliere |
+| --- | --- |
+| La pietanza, eventualmente con un avviso per il forno | **Pietanza**. Imposta l’obiettivo al cuore. Se la sonda ha anche il sensore in testa, puoi attivare il monitoraggio dell’intervallo forno/BBQ e indicare i limiti. Non serve una seconda sonda. |
+| Solo il forno o il BBQ | **Solo forno/BBQ**. Sulla Station conta soltanto la testa esposta. Sull’IHT-2PB assegna a questo compito una delle due sonde esterne cablate, non la punta pieghevole. |
+
+Se sulla 1.4.0 vedi ancora **Sorgente lettura**, è normale. Se hai già installato la nuova interfaccia, ricarica la pagina (Ctrl+F5 da computer) e riapri la scheda. Ricaricare la pagina non aggiorna la versione installata.
+
+Nella griglia **Cotture (HA)** le schede si allineano per riga e si dispongono in colonna sugli schermi stretti. **Modifica pietanza**, **Prolunga scadenza** e **Termina pietanza** agiscono sulla singola scheda. **Tolto dal calore: avvia riposo** avvia il riposo di quella pietanza; non la termina. Per un’altra pietanza dello stesso evento usa **Aggiungi pietanza** sotto il nome del termometro. **Termina tutte su questo termometro** chiede conferma ed elenca le pietanze interessate: quelle sull’altra base restano in corso.
+
+Il grafico della singola scheda mostra la temperatura nel tempo. Apri **Andamento temperatura** per i dettagli: il cuore e la testa esposta hanno lo stesso asse del tempo, ma scale di temperatura indipendenti. Le linee di riferimento mostrano l’obiettivo attuale e l’eventuale preavviso HA; la fascia nel grafico della testa indica l’intervallo forno impostato. Una sonda per il solo forno mostra solo il grafico del forno. Un vuoto nella curva indica che manca una lettura, non che la temperatura è scesa a zero. Nel confronto **Sonde in cottura · ultima ora** puoi passare dal cuore al forno e selezionare una pietanza per mostrarne le soglie: questa selezione non cambia gli avvisi.
+
+Se la sonda misura anche l’aria, il valore **Forno/BBQ** nella scheda della pietanza proviene dalla testa esposta. Accanto alla fascia impostata leggi **In fascia**, **Sotto il minimo** o **Sopra il massimo**. È il confronto con l’ultima misura aggiornata, non la conferma di un allarme. Senza fascia la scheda mostra la sola lettura; un dato non recente non viene classificato.
+
 ## Pietanza e camera sulla stessa sonda
+
+**Con la Station INT-14-BW:** inserisci la punta nella pietanza oltre la tacca incisa e lascia la testa esposta. La punta misura il cuore (da −10 a 100 °C); solo la testa misura l’aria (da 0 a 300 °C). Puoi impostare 54 °C al cuore e un avviso forno tra 105 e 115 °C sulla stessa sonda. Anche per sorvegliare il solo forno, non lasciare la sonda wireless intera sulla griglia. [Manuale INKBIRD INT-14-BW, uso della sonda](https://www.inkbird.com/cdn/shop/files/INT-14-BW_English_manual_V5.0.pdf#page=14).
+
+**Con l’istantaneo IHT-2PB:** per il forno usa una delle due sonde **cablate**, non la punta pieghevole. Se usi un’esterna per il cibo e l’altra per il forno, ciascuna misura solo dove la posizioni. Le sonde esterne misurano da −50 a 300 °C; il corpo del termometro resta fuori e il cavo va tenuto lontano dalle fiamme. [Manuale INKBIRD IHT-2PB, uso delle sonde esterne](https://www.inkbird.com/cdn/shop/files/IHT-2PB_English_Product_Manual.pdf#page=26).
+
+**Solo forno/BBQ:** per misurare l’aria vicino a un punto della griglia con la Station, puoi ad esempio inserire la punta oltre la tacca in una patata abbastanza grande. Tieni la testa esposta senza farle toccare la griglia, lontano dalle fiamme. Imposta solo i limiti del forno: la temperatura della patata non deve far scattare alcun avviso.
 
 Cook Control raggruppa le letture per **sonda fisica**. La tabella mostra quali
 sensori cerca per ciascun modello: compaiono solo quelli esposti dal driver
 installato e identificati senza ambiguità. Riconoscere il modello non abilita
 nuovi comandi hardware.
+
+Per limiti di misura e canali disponibili: [Station e modelli provati dalla community](PROBE_LIMITS.md) · [varianti sperimentali e modelli solo a catalogo](PROBE_LIMITS_VARIANTS.md).
 
 | Tipo di sonda | Come leggere i valori |
 | --- | --- |
@@ -36,11 +65,16 @@ nuovi comandi hardware.
 | INT-12-BW | La sonda 1 misura cibo e ambiente; la sonda 2 misura solo il cibo. |
 | INT-14S-BW / INT-12E-BW | Rispettivamente quattro e due sonde fisiche. Su ciascuna, **Food 1**–**Food 4** sono punti lungo la stessa sonda, non quattro pietanze. **Ambiente** è una quinta lettura, distinta. |
 | INT-11I-B | Un solo punto nel cibo; nessun sensore camera sulla stessa sonda. |
-| IHT-2PB | La punta integrata, **Esterna 1** ed **Esterna 2** misurano una temperatura ciascuna. Le due esterne sono sonde cablate distinte, non due punti di misura della punta integrata. Nessuna delle tre fornisce anche la temperatura della camera. |
+| IHT-2PB | **Punta integrata** per una lettura istantanea; **Esterna 1** ed **Esterna 2** per il cibo oppure per il forno, in base a dove le posizioni. Una sola lettura per sonda. |
 
-Su una sonda multipunto scegli quale punto usare per l'obiettivo della pietanza.
-Gli altri punti non vengono mediati né usati al suo posto se la lettura non è
-recente. Se la stessa sonda misura anche l'aria, puoi mantenere l'**obiettivo
+Su INT-14S-BW e INT-12E-BW imposti **un solo obiettivo per la pietanza**. Per le nuove cotture scegli quando ricevere l’avviso HA:
+
+- **Primo punto** (predefinito): avvisa appena un punto aggiornato raggiunge l’obiettivo. Con un obiettivo di 54 °C e letture di 54, 53, 50 e 48 °C, l’avviso scatta subito e riporta minimo 48 °C e massimo 54 °C.
+- **Media dei quattro punti**: con le stesse letture la media è 51,25 °C e non scatta l’avviso. Con 59, 53, 52 e 52 °C la media arriva a 54 °C: l’avviso riporta minimo 52 °C e massimo 59 °C. Se manca un punto aggiornato, HA non calcola una media parziale.
+
+Minimo e massimo sono letture, non soglie aggiuntive. La testa è sempre esclusa dal calcolo. Le cotture già impostate su un punto preciso continuano a usare quel punto. Questi criteri riguardano Home Assistant, non modificano l’allarme fisico della base.
+
+Se la stessa sonda misura anche l'aria, puoi mantenere l'**obiettivo
 della pietanza** e sorvegliare un **intervallo per la camera** senza impegnare
 una seconda sonda. Per esempio, con un obiettivo al cuore di **54 °C**, impostare
 la camera a **120 °C con tolleranza ±5 °C** equivale a indicare **115 °C come
@@ -84,10 +118,7 @@ lettura recente dal sensore scelto: un dato vecchio non equivale a un nuovo
 superamento della soglia. Se la station non riporta il preavviso di tutte le
 sonde, Cook Control non inventa i valori mancanti e non invia la modifica fisica.
 
-La prova nell'interfaccia HA reale è stata eseguita sulla precedente `ui.5`:
-la bozza è stata annullata prima di avviare una cottura. Il [registro delle
-verifiche](VALIDATION.md) distingue i test offline della 1.4.0 da questa prova,
-che non attesta un'installazione della 1.4.0 o il funzionamento del cicalino.
+Il [registro delle verifiche](VALIDATION.md) distingue la precedente prova in bozza, i test offline degli avvisi e l’installazione della versione privata su HA. L’installazione e il riconoscimento delle sonde non confermano che il cicalino o un altoparlante abbiano suonato.
 
 ## Avvisi e accesso
 
@@ -125,7 +156,7 @@ validi i permessi esistenti.
 ## Installazione e aggiornamento
 
 1. Scarica **lo ZIP del pacchetto**, non l'archivio del codice sorgente, dalla
-   [release Cook Control 1.4.0](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.0).
+   [release Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.1).
    Estrailo fuori dalla cartella di configurazione di HA. Contiene backend Cook,
    package YAML, moduli web e definizione della plancia, non i driver.
 2. **Stai aggiornando?** Termina le cotture attive o pianifica l'interruzione.
@@ -144,7 +175,7 @@ validi i permessi esistenti.
    e package. Ricaricare il browser non carica le modifiche Python. Nelle risorse
    della plancia aggiungi un solo **modulo JavaScript** con questo URL. Se stai
    aggiornando, modifica la risorsa Cook Control esistente, senza duplicarla:
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0`.
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1`.
 5. Usa il file [dashboard.yaml](dashboard.yaml) come configurazione grezza di
    una **plancia dedicata a Cook Control** (nello ZIP: `cook-control/dashboard.yaml`).
    La strategia è `custom:inkbird-cook-control`. Ricarica il browser o l'app Companion.

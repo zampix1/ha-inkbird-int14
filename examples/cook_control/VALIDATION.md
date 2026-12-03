@@ -1,5 +1,25 @@
 # Cook Control Validation
 
+## Cook Control 1.4.1
+
+The private grid/oven frontend was loaded on the existing `1.4.1b1` backend without a restart; the served files matched the deployment and before/after checks found no changes to presets, thresholds or alarms. This was not a live installation of the final public ZIP.
+
+The browser suite uses simulated HA to exercise matched card and button heights with four and six dishes, unequal chamber and delivery content, one-column mobile cards, the shared graph and commands scoped to individual dishes or thermometers. It checks the oven range in Italian/°C and English/°F, including readings exactly at the limits, stale readings, and physical probes that cannot report chamber temperature.
+
+### Private build on a running Home Assistant
+
+On 2026-12-03, after one Core restart, the Cook Control subscription reported `1.4.1b1` and both grouped-probe and multi-point capabilities. All ten dashboard assets served over HTTP matched the candidate. The running backend discovered four INT-14-BW probes with one food point and one ambient head each. On two IHT-2PB units it offered the external wired probes, but not the fold-out tip, as oven sources.
+
+The active session, dish settings, personal presets and history IDs matched the pre-update snapshot. No thermometer command was sent; the physical target values were unavailable before the restart and could not be compared. No live INT-14S-BW or INT-12E-BW, food-target crossing, speaker output or buzzer was tested in this installation.
+
+### Offline checks
+
+These are **offline software checks**, not tests on the owners’ thermometers:
+
+- The registry and engine tests distinguish 13 INT driver profiles: nine with mapped temperatures and four with no live Cook Control channels. See [model limits](PROBE_LIMITS.md) and [other profiles](PROBE_LIMITS_VARIANTS.md). A chamber-only cook on a wireless probe reads the exposed head. The potato-holder test varies the food tip from 49 to 99 °C without assigning a food target or producing a food alert.
+- The notification-payload test runs the real Cook Control manager, engine and delivery planner with fake HA services. At a 54 °C target, **54 / 53 / 50 / 48** triggers the first-point policy with **48–54 °C** in the message. The mean policy does not trigger on those readings or on **58.9 / 53 / 52 / 52** (53.975 °C). It triggers on **59 / 53 / 52 / 52**, reporting **52–59 °C**. No second notification is sent as the remaining points warm up. The independent 112 °C oven reading never enters the food span. Italian/Celsius and English/Fahrenheit messages were checked. No audio or hardware actuation was requested.
+- The Edge dashboard matrix exercises nine mapped INT profiles, the legacy station alias and IHT-2PB at 390 and 1280 px in Italian/°C and English/°F, using registry fixtures and simulated HA card hosts. The run completed **265 cases with zero failures**, recorded 102 screenshots and made no external requests or live writes. It covers new cooks, review, edits, missing/stale readings, physical control visibility, distinct food points and the oven-only workflow. This is not a screenshot of a community member’s actual HA installation.
+
 ## Cook Control 1.4.0
 
 | Evidence | What it establishes |

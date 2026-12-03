@@ -2,6 +2,7 @@
 
 import math
 from copy import deepcopy
+from decimal import Decimal
 from uuid import uuid4
 
 FRESH_SECONDS = 120
@@ -47,13 +48,20 @@ def fresh(reading, now):
     return epoch is not None and -60 <= now - epoch <= FRESH_SECONDS and number(reading.get("temperature")) is not None
 
 
-FOOD_POINTS = {"temperature", "food_1", "food_2", "food_3", "food_4"}
+NUMBERED_FOOD = ("food_1", "food_2", "food_3", "food_4")
+FOOD_POINTS = {"temperature", *NUMBERED_FOOD}
+MULTI_MODELS = {"int14s_bw", "int12e_bw"}
+FOOD_POLICIES = {"first_to_target", "food_mean"}
 CHAMBER_KINDS = {"chamber_high", "chamber_low"}
+BAND_KINDS = {"band_high", "band_low"}
 
 
 def sensor_groups(layout):
     if "temperature_sensors" not in layout:
-        return {"temperature": "food", **({"ambient": "ambient"} if layout.get("ambient_entity") else {})}
+        return {
+            **({"temperature": "food"} if layout.get("entity") else {}),
+            **({"ambient": "ambient"} if layout.get("ambient_entity") else {}),
+        }
     return {
         s["id"]: s["group"]
         for s in layout["temperature_sensors"] or ()
@@ -66,27 +74,117 @@ def first_food(groups):
     return next((sid for sid, group in groups.items() if group == "food"), None)
 
 
+def new_food_source(device, groups):
+    if device["model"] in MULTI_MODELS:
+        return "first_to_target" if any(groups.get(sid) == "food" for sid in NUMBERED_FOOD) else None
+    return first_food(groups)
+
+
+def valid_food_source(device, groups, source):
+    if device["model"] in MULTI_MODELS and source == "temperature":
+        return False
+    return isinstance(source, str) and (
+        groups.get(source) == "food" or (source in FOOD_POLICIES and new_food_source(device, groups) == "first_to_target")
+    )
+
+
+def draft_food_source(device, groups, config, settings, starting):
+    if "food_sensor" in settings:
+        return settings["food_sensor"]
+    if starting or (
+        settings.get("armed") is True and not config["armed"] and config.get("started") is None and not config.get("food_source_explicit")
+    ):
+        return new_food_source(device, groups)
+    return config.get("food_sensor", first_food(groups))
+
+
+def policy_reading(points, source, now):
+    # These profiles have four physical food points even with a partial registry.
+    # Never consult flat aliases, the ambient head or a synthetic average entity.
+    usable = []
+    for sid in NUMBERED_FOOD:
+        p = points.get(sid) or {}
+        value, epoch = number(p.get("value")), number(p.get("epoch"))
+        if value is not None and -10 <= value <= 100 and fresh({"temperature": value, "epoch": epoch}, now):
+            usable.append((value, epoch))
+    count = len(usable)
+    hot = max(usable) if count else (None, None)
+    stats = {"min": min(usable)[0] if count else None, "max": hot[0], "fresh_count": count, "total_count": len(NUMBERED_FOOD)}
+    if source == "food_mean":
+        operand = (math.fsum(v for v, _ in usable) / count, min(t for _, t in usable)) if count == len(NUMBERED_FOOD) else (None, None)
+    else:
+        operand = hot
+    return {"temperature": operand[0], "epoch": operand[1], "food_stats": stats}
+
+
 def probe_layout(device, channel):
     return next((item for item in device["layout"] if item["id"] == channel), {})
+
+
+def chamber_source(device, channel):
+    groups = sensor_groups(probe_layout(device, channel))
+    if device["model"] == "iht2pb":
+        return "temperature" if channel in {"2", "3"} and groups.get("temperature") == "food" else None
+    if device["model"] == "int11i_b" or (device["model"] == "int12_bw" and channel == "2"):
+        return None
+    return "ambient" if groups.get("ambient") == "ambient" else None
+
+
+def sensor_limits(device, channel, point):
+    model = device["model"]
+    if point == "ambient" and (model in {"int14_bw", "int14s_bw", "int12e_bw"} or (model == "int12_bw" and channel == "1")):
+        return (0, 300)
+    if (model in {"int14_bw", "int11i_b", "int12_bw"} and point == "temperature") or (
+        model in MULTI_MODELS and (point in NUMBERED_FOOD or point in FOOD_POLICIES)
+    ):
+        return (-10, 100)
+    if model == "iht2pb" and channel in {"1", "2", "3"} and point == "temperature":
+        return (-50, 300)
+    return None
+
+
+def within_limits(value, limits):
+    value = number(value)
+    return value is not None and (limits is None or limits[0] <= value <= limits[1])
 
 
 def probe_label(device, channel):
     return probe_layout(device, channel).get("name") or device.get("missing_probe_names", {}).get(channel) or f"Probe {channel}"
 
 
-def probe_reading(device, channel, raw):
+def probe_reading(device, channel, raw, now):
     """Project the chosen physical point without substituting a sibling's value or epoch."""
     raw = raw or {}
     layout = probe_layout(device, channel)
     groups = sensor_groups(layout)
     selected = device["channels"][channel].get("food_sensor", first_food(groups))
+    policy = selected in FOOD_POLICIES and device["model"] in MULTI_MODELS
     if not layout:
-        return {"food_sensor": selected, "temperature": None, "epoch": None, "ambient": None, "ambient_epoch": None, "sensor_readings": {}}
+        return {
+            "food_sensor": selected,
+            "temperature": None,
+            "epoch": None,
+            "ambient": None,
+            "ambient_epoch": None,
+            "sensor_readings": {},
+            **(policy_reading({}, selected, now) if policy else {}),
+        }
     if "sensor_readings" not in raw and "temperature_sensors" not in layout:
-        if selected == "temperature":
-            return {**raw, "food_sensor": selected}
-        return {**raw, "food_sensor": selected, "temperature": None, "epoch": None}
+        row = {**raw, "food_sensor": selected}
+        for sid, stamp in (("temperature", "epoch"), ("ambient", "ambient_epoch")):
+            if sid in groups and number(raw.get(sid)) is not None and not within_limits(raw[sid], sensor_limits(device, channel, sid)):
+                row["sensor_freshness_sources"] = {**row.get("sensor_freshness_sources", {}), sid: "outside_sensor_range"}
+            if (
+                sid not in groups
+                or (sid == "temperature" and (selected != sid or device["model"] in MULTI_MODELS))
+                or not within_limits(raw.get(sid), sensor_limits(device, channel, sid))
+            ):
+                row.update({sid: None, stamp: None})
+        if policy:
+            row.update(policy_reading({}, selected, now))
+        return row
     points = {}
+    sources = dict(raw.get("sensor_freshness_sources", {}))
     for sid in groups:
         if "sensor_readings" in raw:
             point = (raw["sensor_readings"] or {}).get(sid) or {}
@@ -97,31 +195,43 @@ def probe_reading(device, channel, raw):
             value, epoch = raw.get("ambient"), raw.get("ambient_epoch")
         else:
             value = epoch = None  # A flat value cannot identify a numbered food point.
-        points[sid] = {"value": number(value), "epoch": number(epoch)}
-    food = points.get(selected, {}) if groups.get(selected) == "food" else {}
+        if number(value) is not None and not within_limits(value, sensor_limits(device, channel, sid)):
+            sources[sid] = "outside_sensor_range"
+        points[sid] = (
+            {"value": number(value), "epoch": number(epoch)}
+            if within_limits(value, sensor_limits(device, channel, sid))
+            else {"value": None, "epoch": None}
+        )
+    food = points.get(selected, {}) if groups.get(selected) == "food" and valid_food_source(device, groups, selected) else {}
     ambient = points.get("ambient", {})
     return {
         **raw,
         "food_sensor": selected,
         "sensor_readings": points,
+        "sensor_freshness_sources": sources,
         "temperature": food.get("value"),
         "epoch": food.get("epoch"),
         "ambient": ambient.get("value"),
         "ambient_epoch": ambient.get("epoch"),
+        **(policy_reading(points, selected, now) if policy else {}),
     }
 
 
 def sampled_temperature(sample, channel, selected):
     point = sample["channels"].get(channel, {})
+    if selected in FOOD_POLICIES:
+        return policy_reading(point.get("sensor_readings", {}), selected, sample["at"])["temperature"]
     if "sensor_readings" not in point:
         return point.get("temperature") if point.get("food_sensor", "temperature") == selected else None
     sensor = point["sensor_readings"].get(selected, {})
     return sensor.get("value") if fresh({"temperature": sensor.get("value"), "epoch": sensor.get("epoch")}, sample["at"]) else None
 
 
-def in_early_window(temperature, target, delta):
-    # Compare against a decimal Celsius threshold, e.g. 57.1 - 0.3 is 56.8.
-    return round(target - delta, 6) <= temperature < target
+def early_threshold(target, delta, source):
+    if source in FOOD_POLICIES:
+        # Preserve the configured decimal boundary; never round the operand to display precision.
+        return float(Decimal(str(target)) - Decimal(str(delta)))
+    return round(target - delta, 6)
 
 
 def food_or_phase(device, channel, name):
@@ -240,10 +350,21 @@ class Engine:
         self.data["presets"] = rows
 
     def discover(self, descriptors):
+        # A cached layout is not evidence that a head is still registered.
+        descriptors = list(descriptors)
+        found = {item["id"] for item in descriptors}
+        descriptors.extend(
+            {"id": key, "layout": [], "inspection": [], "epochs": []}
+            for key, device in self.data["devices"].items()
+            if key not in found and (device["layout"] or device.get("inspection"))
+        )
+        changed = False
         for descriptor in descriptors:
             key = descriptor["id"]
             device = self.data["devices"].setdefault(key, {"channels": {}, "session": None})
             previous = device.get("layout", [])
+            if previous != descriptor["layout"] or descriptor.get("inspection") != device.get("inspection"):
+                changed = True
             present = {item["id"] for item in descriptor["layout"]}
             missing = {cid: label for cid, label in device.get("missing_probe_names", {}).items() if cid not in present}
             alias = device.get("alias")
@@ -274,13 +395,24 @@ class Engine:
                     channel_defaults(channel["name"]),
                 )
                 config = device["channels"][channel["id"]]
-                if "temperature_sensors" in channel and (default := first_food(sensor_groups(channel))):
+                groups = sensor_groups(channel)
+                default = first_food(groups) if config["armed"] or config.get("started") is not None else new_food_source(device, groups)
+                if "temperature_sensors" in channel and default:
                     config.setdefault("food_sensor", default)
-            for config in device["channels"].values():
+            for cid, config in device["channels"].items():
                 config.setdefault("early_delta_c", 0)
                 config.setdefault("rest_auto", True)
                 config.setdefault("rest_minutes", None)
                 config.setdefault("stall", {"enabled": None, "minutes": 45, "rate": 1, "min_temp": 40})
+                # Keep the dish, its original settings and archive for correction.
+                # Never reinterpret a persisted chamber rule as a food alert.
+                if config["armed"] and config.get("band") is not None and not self.rule_valid(device, cid, config["band"]):
+                    config.update(armed=False, snooze=None, rest=None)
+                    config.pop("band_state", None)
+                    self.pending.pop((key, cid, "band"), None)
+                    self.cancel_deliveries(key, cid)
+                    changed = True
+        return changed
 
     def start(self, key, now, name="", hours=DEFAULT_HOURS):
         device = self.data["devices"][key]
@@ -328,7 +460,7 @@ class Engine:
             if config.get("started") is not None or config["armed"]:
                 raise ValueError("Probe already assigned to an active dish")
             config = channel_defaults(layout["name"], config["generation"] + 1)
-            if "temperature_sensors" in layout and (default := first_food(groups)):
+            if "temperature_sensors" in layout and (default := new_food_source(device, groups)):
                 config["food_sensor"] = default
         if set(patch) - {
             "name",
@@ -344,25 +476,25 @@ class Engine:
         }:
             raise ValueError("Unknown channel setting")
         updated = dict(patch)
-        if "food_sensor" in patch and (not isinstance(patch["food_sensor"], str) or groups.get(patch["food_sensor"]) != "food"):
+        selected = draft_food_source(device, groups, config, patch, new_dish)
+        if "food_sensor" in patch and not valid_food_source(device, groups, selected):
             raise ValueError("Select an available food sensor on this probe")
+        if selected in FOOD_POLICIES and selected != config.get("food_sensor"):
+            updated["food_sensor"] = selected
+        if not new_dish and config.get("started") is None and "food_sensor" in patch and device["model"] in MULTI_MODELS:
+            updated["food_source_explicit"] = True
         if "food_sensor" in updated and "food_sensor" not in config and updated["food_sensor"] == first_food(groups):
             del updated["food_sensor"]  # An explicit legacy default must not re-arm an existing dish.
-        has_food = groups.get(updated.get("food_sensor", config.get("food_sensor", first_food(groups)))) == "food"
+        has_food = valid_food_source(device, groups, selected)
         if "early_delta_c" in patch:
             delta = patch["early_delta_c"]
             if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not 0 <= delta <= 40:
                 raise ValueError("Early alert must be a number from 0 to 40 C below the target")
-            updated["early_delta_c"] = round(delta, 6)
+            updated["early_delta_c"] = delta if selected in FOOD_POLICIES else round(delta, 6)
         if "band" in patch and patch["band"] is not None:
-            updated["band"] = self.validate_band(patch["band"])
-            legacy_station = "temperature_sensors" not in layout and device["model"] == "int14_bw"
-            if updated["band"]["source"] == "ambient" and "ambient" not in groups and not legacy_station:
-                raise ValueError("Select the dedicated probe as chamber sensor")
-            if updated["band"]["source"] == "temperature" and not has_food:
-                raise ValueError("Select an available dedicated probe sensor")
+            updated["band"] = self.probe_band(device, channel, patch["band"])
         if "chamber_band" in patch and patch["chamber_band"] is not None:
-            rule = self.validate_chamber_band(patch["chamber_band"])
+            rule = self.probe_band(device, channel, patch["chamber_band"], combined=True)
             if "ambient" not in groups or not has_food:
                 raise ValueError("A chamber range needs a separate ambient sensor on this food probe")
             updated["chamber_band"] = rule
@@ -370,9 +502,20 @@ class Engine:
             raise ValueError("A separate chamber range is available only for a food dish")
         if "target" in patch:
             value = number(patch["target"])
-            if value is None or not 0 <= value <= 350:
+            if isinstance(patch["target"], bool) or value is None or not 0 <= value <= 350:
                 raise ValueError("Target must be between 0 and 350 C")
+            if value and not within_limits(
+                value, sensor_limits(device, channel, updated.get("food_sensor", config.get("food_sensor", first_food(groups))))
+            ):
+                raise ValueError("Food target outside the selected sensor range")
             updated["target"] = value
+        effective = {**config, **updated}
+        if effective.get("band") is not None and updated.get("armed"):
+            self.probe_band(device, channel, effective["band"])
+        if effective.get("chamber_band") is not None and updated.get("armed"):
+            self.probe_band(device, channel, effective["chamber_band"], combined=True)
+        if not effective.get("band") and ({"target", "early_delta_c", "food_sensor", "band"} & patch.keys() or updated.get("armed")):
+            self.check_food_limits(device, channel, effective)
         if (new_dish or updated.get("armed")) and not updated.get("band", config.get("band")) and not has_food:
             raise ValueError("Select an available food sensor on this probe")
         if updated.get("band", config.get("band")):
@@ -475,26 +618,50 @@ class Engine:
             self.histories[device["session"]]["summary"] = deepcopy(summary)
 
     @staticmethod
+    def check_food_limits(device, channel, config):
+        limits = sensor_limits(device, channel, config.get("food_sensor", "temperature"))
+        target = config["target"]
+        if not within_limits(target, limits):
+            raise ValueError("Food target outside the selected sensor range")
+        if (
+            target
+            and config.get("early_delta_c")
+            and not within_limits(early_threshold(target, config["early_delta_c"], config.get("food_sensor")), limits)
+        ):
+            raise ValueError("Absolute early-alert temperature outside the selected sensor range")
+
+    @classmethod
+    def probe_band(cls, device, channel, rule, *, combined=False):
+        source = chamber_source(device, channel)
+        if not source or not isinstance(rule, dict) or rule.get("source") != source or (combined and source != "ambient"):
+            raise ValueError("No compatible chamber sensor: select the ambient head or a dedicated IHT external probe")
+        band = cls.validate_band(rule)
+        limits = sensor_limits(device, channel, source)
+        if any(not within_limits(band[k], limits) for k in ("low", "high", "target") if band.get(k) is not None):
+            raise ValueError("Chamber limits outside the selected sensor range")
+        return band
+
+    @classmethod
+    def rule_valid(cls, device, channel, rule, *, combined=False):
+        try:
+            cls.probe_band(device, channel, rule, combined=combined)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
     def validate_band(rule):
-        if not isinstance(rule, dict) or rule.get("source") not in {"ambient", "temperature"}:
+        if not isinstance(rule, dict) or rule.get("source") not in ("ambient", "temperature"):
             raise ValueError("Select an ambient sensor or a dedicated probe")
+        if any(isinstance(rule.get(k), bool) for k in ("low", "high", "delay", "margin")):
+            raise ValueError("Invalid temperature band")
         lo, hi = number(rule.get("low")), number(rule.get("high"))
         delay, margin = number(rule.get("delay", 2)), number(rule.get("margin", 1))
-        if hi is None or not -50 < hi <= 350 or (rule.get("low") is not None and (lo is None or not -50 <= lo < hi)):
+        if hi is None or not -50 <= hi <= 350 or (rule.get("low") is not None and (lo is None or not -50 <= lo < hi)):
             raise ValueError("Invalid temperature limits")
         if delay is None or not 0 <= delay <= 60 or margin is None or not 0 < margin <= 10 or (lo is not None and 2 * margin >= hi - lo):
             raise ValueError("Invalid delay or hysteresis")
-        return dict(low=lo, high=hi, delay=delay, margin=margin, source=rule["source"])
-
-    @classmethod
-    def validate_chamber_band(cls, rule):
-        if (
-            not isinstance(rule, dict)
-            or rule.get("source") != "ambient"
-            or any(isinstance(rule.get(k), bool) for k in ("low", "high", "delay", "margin"))
-        ):
-            raise ValueError("Select an explicit ambient chamber range")
-        band = cls.validate_band(rule)
+        band = dict(low=lo, high=hi, delay=delay, margin=margin, source=rule["source"])
         if "mode" not in rule:
             if "target" in rule or "tolerance" in rule:
                 raise ValueError("Chamber target and tolerance require target mode")
@@ -548,7 +715,7 @@ class Engine:
         label = probe_label(d, channel)
         d["channels"][channel] = channel_defaults(label, c["generation"] + 1)
         layout = probe_layout(d, channel)
-        if "temperature_sensors" in layout and (default := first_food(sensor_groups(layout))):
+        if "temperature_sensors" in layout and (default := new_food_source(d, sensor_groups(layout))):
             d["channels"][channel]["food_sensor"] = default
         self.stall_tracking.pop((key, channel), None)
         for token in ((key, channel), (key, channel, "band"), (key, channel, "chamber_band")):
@@ -631,7 +798,7 @@ class Engine:
         chamber = token[-1] == "chamber_band"
         rule = config[token[-1]]
         state = "chamber_state" if chamber else "band_state"
-        stamp = reading.get("ambient_epoch", reading.get("epoch")) if rule["source"] == "ambient" else reading.get("epoch")
+        stamp = reading.get("ambient_epoch" if rule["source"] == "ambient" else "epoch")
         if not fresh({"temperature": measured, "epoch": stamp}, now):
             self.pending.pop(token, None)
             return None, False
@@ -688,12 +855,23 @@ class Engine:
                     history["summary"] = deepcopy(self.data["index"][sid])
                     changed = True
             for channel, config in device["channels"].items():
-                row = probe_reading(device, channel, current.get(channel, {}))
-                food_reading = sid and config["armed"] and not config.get("band") and config["target"] > 0 and fresh(row, now)
+                row = probe_reading(device, channel, current.get(channel, {}), now)
+                limits = sensor_limits(device, channel, row["food_sensor"])
+                food_reading = (
+                    sid
+                    and config["armed"]
+                    and config.get("band") is None
+                    and config["target"] > 0
+                    and within_limits(config["target"], limits)
+                    and fresh(row, now)
+                )
                 ready = food_reading and row["temperature"] >= config["target"]
                 pending_key = (key, channel)
                 kind = None
                 band = config.get("band")
+                if band is not None and not self.rule_valid(device, channel, band):
+                    self.pending.pop((key, channel, "band"), None)
+                    continue
                 measured = number(row.get(band["source"] if band else "temperature"))
                 if band and sid and config["armed"]:
                     kind, band_changed = self.check_band((key, channel, "band"), config, row, measured, now)
@@ -702,7 +880,7 @@ class Engine:
                     self.pending.pop(pending_key, None)
                 else:
                     since = self.pending.setdefault(pending_key, now)
-                    if config["alerted"] != config["generation"] and now - since >= READY_SECONDS:
+                    if config["alerted"] != config["generation"] and (row["food_sensor"] in FOOD_POLICIES or now - since >= READY_SECONDS):
                         config["alerted"] = config["generation"]
                         kind = "target"
                         minutes = config.get("rest_minutes")
@@ -712,17 +890,31 @@ class Engine:
                             config["rest"] = now + minutes * 60
                             config["rest_source"] = "auto"
                 delta = config.get("early_delta_c", 0)
-                if food_reading and delta and row["epoch"] >= config.get("early_since", config.get("started", 0)):
+                if (
+                    food_reading
+                    and delta
+                    and within_limits(threshold := early_threshold(config["target"], delta, row["food_sensor"]), limits)
+                ):
                     if ready or config["alerted"] == config["generation"]:
                         if config.get("early_state") != "past_target":
                             config["early_state"] = "past_target"
                             self.cancel_deliveries(key, channel, "early")
                             changed = True
-                    elif not config.get("early_state") and in_early_window(measured, config["target"], delta):
+                    elif (
+                        not config.get("early_state")
+                        and row["epoch"] >= config.get("early_since", config.get("started", 0))
+                        and threshold <= measured < config["target"]
+                    ):
                         config["early_state"] = "sent"
                         kind = "early"
                 kinds = [kind] if kind else []
-                if sid and config["armed"] and not band and config.get("chamber_band"):
+                if (
+                    sid
+                    and config["armed"]
+                    and not band
+                    and config.get("chamber_band")
+                    and self.rule_valid(device, channel, config["chamber_band"], combined=True)
+                ):
                     chamber, transition = self.check_band((key, channel, "chamber_band"), config, row, row.get("ambient"), now)
                     old_chamber = self.data["outbox"].get(config.get("chamber_notice_id"))
                     if transition or (old_chamber and not self.chamber_deliverable(old_chamber, readings, now)):
@@ -730,6 +922,8 @@ class Engine:
                         changed = True
                     if chamber:
                         kinds.append(chamber)
+                else:
+                    self.pending.pop((key, channel, "chamber_band"), None)
                 for reminder in ("snooze", "rest"):
                     deadline = config[reminder]
                     if deadline is not None and now - deadline > 300:
@@ -753,6 +947,8 @@ class Engine:
                     }
                     if kind == "early":
                         notice["early_delta_c"] = delta
+                    if kind in BAND_KINDS:
+                        notice.update(band=deepcopy(band), sensor=band["source"])
                     if kind in CHAMBER_KINDS:
                         rule = config["chamber_band"]
                         notice.update(
@@ -763,6 +959,8 @@ class Engine:
                         )
                     elif not band:
                         notice["food_sensor"] = row["food_sensor"]
+                        if "food_stats" in row:
+                            notice["food_stats"] = dict(row["food_stats"])
                     notices.append(notice)
                     self.event(key, now, "alert", notice=deepcopy(notice), channel=channel)
                     changed = True
@@ -777,16 +975,17 @@ class Engine:
                 channel: {
                     "temperature": row.get("temperature") if fresh(row, now) else None,
                     "ambient": row.get("ambient")
-                    if fresh({"temperature": row.get("ambient"), "epoch": row.get("ambient_epoch", row.get("epoch"))}, now)
+                    if fresh({"temperature": row.get("ambient"), "epoch": row.get("ambient_epoch")}, now)
                     else None,
                     "battery": row.get("battery"),
                     "target": config["target"],
                     "armed": config["armed"],
                     "food_sensor": row["food_sensor"],
+                    **({"food_stats": row["food_stats"]} if "food_stats" in row else {}),
                     **({"sensor_readings": row["sensor_readings"]} if "sensor_readings" in row else {}),
                 }
                 for channel, config in device["channels"].items()
-                if (row := probe_reading(device, channel, readings.get(channel, {})))
+                if (row := probe_reading(device, channel, readings.get(channel, {}), now))
             },
         }
 
@@ -797,7 +996,7 @@ class Engine:
             if not history:
                 continue
             for channel, config in device["channels"].items():
-                row = probe_reading(device, channel, readings.get(key, {}).get(channel, {}))
+                row = probe_reading(device, channel, readings.get(key, {}).get(channel, {}), now)
                 if not config["armed"] or not fresh(row, now):
                     self.stall_tracking.pop((key, channel), None)
                     continue
@@ -812,7 +1011,11 @@ class Engine:
                         if device["model"] == "iht2pb":
                             device["battery_alerted_session"] = device["session"]
                 rule = config["stall"]
-                enabled = not config.get("band") and (options.get("stall") if rule["enabled"] is None else rule["enabled"])
+                enabled = (
+                    not config.get("band")
+                    and within_limits(config["target"], sensor_limits(device, channel, row["food_sensor"]))
+                    and (options.get("stall") if rule["enabled"] is None else rule["enabled"])
+                )
                 stall_key = (key, channel)
                 if not enabled or not rule["min_temp"] <= row["temperature"] < config["target"]:
                     self.stall_tracking.pop(stall_key, None)
@@ -848,6 +1051,8 @@ class Engine:
                         "session": device["session"],
                         "generation": config["generation"],
                         "kind": kind,
+                        "food_sensor": row["food_sensor"],
+                        **({"food_stats": dict(row["food_stats"])} if "food_stats" in row else {}),
                     }
                     notices.append(notice)
                     self.event(key, now, "alert", channel=channel, notice=deepcopy(notice))
@@ -886,6 +1091,8 @@ class Engine:
         if notice["kind"] != "test":
             config = self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]
             config["chamber_notice_id" if notice["kind"] in CHAMBER_KINDS else "last_notice"] = identifier
+            if notice["kind"] in BAND_KINDS:
+                config["band_notice_id"] = identifier
             if notice["kind"] == "early":
                 config["early_notice_id"] = identifier
         protected = {
@@ -919,28 +1126,66 @@ class Engine:
         if not self.early_notice_current(event):
             return False
         key, channel = event["device_id"], event["channel"]
-        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}))
-        return fresh(row, now) and in_early_window(row["temperature"], event["target"], event["early_delta_c"])
+        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}), now)
+        threshold = early_threshold(event["target"], event["early_delta_c"], event.get("food_sensor"))
+        return fresh(row, now) and threshold <= row["temperature"] < event["target"]
 
     def chamber_notice_current(self, event):
         device = self.data["devices"].get(event["device_id"], {})
         config = device.get("channels", {}).get(event["channel"], {})
-        return bool(
-            device.get("session") == event["session"]
+        combined = event["kind"] in CHAMBER_KINDS
+        field = "chamber_band" if combined else "band"
+        rule = config.get(field)
+        side = event["kind"].rsplit("_", 1)[-1]
+        # Older standalone notices did not record their source. A valid rule
+        # today cannot establish what generated a previously queued message.
+        original = event.get(field)
+        if not (
+            device.get("session")
+            and device["session"] == event["session"]
             and config.get("armed")
-            and config.get("chamber_band")
-            and config.get("chamber_notice_id") == event["id"]
-            and event["kind"] == "chamber_" + str(config.get("chamber_state"))
-        )
+            and self.rule_valid(device, event["channel"], rule, combined=combined)
+            and isinstance(original, dict)
+            and event.get("sensor") == rule["source"]
+            and within_limits(event.get("temperature"), sensor_limits(device, event["channel"], rule["source"]))
+            and all(original.get(k) == rule.get(k) for k in ("source", "high", "low", "delay", "margin"))
+            and side == config.get("chamber_state" if combined else "band_state")
+        ):
+            return False
+        if combined:
+            return config.get("band") is None and config.get("chamber_notice_id") == event["id"] and rule.get(side) == event.get("target")
+        return config["generation"] == event["generation"] and config.get("band_notice_id") == event["id"]
+
+    def food_notice_in_range(self, event):
+        if event["kind"] not in {"early", "target", "snooze", "stall"}:
+            return True
+        device = self.data["devices"].get(event["device_id"])
+        if not device:
+            return False
+        groups = sensor_groups(probe_layout(device, event["channel"]))
+        point = event.get("food_sensor", "temperature")
+        if not valid_food_source(device, groups, point):
+            return False
+        limits = sensor_limits(device, event["channel"], point)
+        target = number(event.get("target"))
+        if not within_limits(target, limits) or not within_limits(event.get("temperature"), limits):
+            return False
+        delta = number(event.get("early_delta_c")) if event["kind"] == "early" else 0
+        return delta is not None and within_limits(early_threshold(target, delta, point), limits)
 
     def chamber_deliverable(self, event, readings, now):
         if not self.chamber_notice_current(event):
             return False
         key, channel = event["device_id"], event["channel"]
-        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}))
-        value = row.get("ambient")
-        return fresh({"temperature": value, "epoch": row.get("ambient_epoch", row.get("epoch"))}, now) and (
-            value > event["target"] if event["kind"] == "chamber_high" else value < event["target"]
+        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}), now)
+        source = event["sensor"]
+        value = row.get(source)
+        rule = event.get("chamber_band") if event["kind"] in CHAMBER_KINDS else event.get("band")
+        side = event["kind"].rsplit("_", 1)[-1]
+        return (
+            rule.get(side) is not None
+            and fresh({"temperature": value, "epoch": row.get("ambient_epoch" if source == "ambient" else "epoch")}, now)
+            and (value > rule[side] if side == "high" else value < rule[side])
         )
 
     def retry(self, identifier, output_id=None):
@@ -951,7 +1196,12 @@ class Engine:
         config = device["channels"][event["channel"]]
         if event["kind"] != "test" and (
             device["session"] != event["session"]
-            or (not self.chamber_notice_current(event) if event["kind"] in CHAMBER_KINDS else config["generation"] != event["generation"])
+            or not self.food_notice_in_range(event)
+            or (
+                not self.chamber_notice_current(event)
+                if event["kind"] in CHAMBER_KINDS | BAND_KINDS
+                else config["generation"] != event["generation"]
+            )
             or (event["kind"] == "early" and not self.early_notice_current(event))
             or (not config["armed"] and event["kind"] not in {"rest", "expiry"})
         ):
@@ -977,19 +1227,34 @@ class Engine:
             row = deepcopy(device)
             for channel, config in row["channels"].items():
                 config.setdefault("early_delta_c", 0)  # Legacy probes may not have been rediscovered yet.
-                reading = probe_reading(device, channel, readings.get(key, {}).get(channel, {}))
+                reading = probe_reading(device, channel, readings.get(key, {}).get(channel, {}), now)
                 config.update(reading)
+                source = chamber_source(device, channel)
+                config["chamber_source"] = source
+                groups = sensor_groups(probe_layout(device, channel))
+                config["food_limits_c"] = (
+                    sensor_limits(device, channel, reading["food_sensor"])
+                    if valid_food_source(device, groups, reading["food_sensor"])
+                    else None
+                )
+                config["chamber_limits_c"] = sensor_limits(device, channel, source) if source else None
                 config["fresh"] = fresh(reading, now)
                 band = config.get("band")
-                if band and band["source"] == "ambient":
-                    config["fresh"] = fresh(
-                        {"temperature": reading.get("ambient"), "epoch": reading.get("ambient_epoch", reading.get("epoch"))}, now
-                    )
+                band_source = band.get("source") if isinstance(band, dict) else None
+                if band is not None and not self.rule_valid(device, channel, band):
+                    config["fresh"] = False
+                elif band_source == "ambient":
+                    config["fresh"] = fresh({"temperature": reading.get("ambient"), "epoch": reading.get("ambient_epoch")}, now)
                 since = self.pending.get((key, channel))
                 config["ready_seconds"] = max(0, now - since) if since is not None else 0
                 config["status"] = (
                     "off"
                     if not config["armed"]
+                    else "unavailable"
+                    if reading["food_sensor"] in FOOD_POLICIES and not band and reading["temperature"] is None
+                    else "unavailable"
+                    if reading.get("sensor_freshness_sources", {}).get(band_source if band else reading["food_sensor"])
+                    == "outside_sensor_range"
                     else "stale"
                     if not config["fresh"]
                     else "reached"
@@ -1057,10 +1322,18 @@ class Engine:
                     ):
                         point["temperature"] = sampled_temperature(sample, channel, selected)
                         point["food_sensor"] = selected
+                        point.pop("food_stats", None)
+                        if selected in FOOD_POLICIES and "sensor_readings" in point:
+                            point["food_stats"] = policy_reading(point["sensor_readings"], selected, sample["at"])["food_stats"]
             result.append(row)
         return {
-            "version": "1.4.0",
-            "capabilities": {"ha_early_alert": True, "ha_early_alert_custom": True, "grouped_probe_sensors": True},
+            "version": "1.4.1",
+            "capabilities": {
+                "ha_early_alert": True,
+                "ha_early_alert_custom": True,
+                "grouped_probe_sensors": True,
+                "multi_food_policies": True,
+            },
             "now": now,
             "initial_device": self.data.get("initial_device"),
             "devices": result,
@@ -1106,6 +1379,45 @@ def announcement(notice, device, italian, unit="C"):
         temperature = temperature * 9 / 5 + 32
     value = f"{temperature:.1f}".rstrip("0").rstrip(".") if temperature is not None else ""
     degrees = ("gradi Fahrenheit" if italian else "degrees Fahrenheit") if unit == "F" else ("gradi" if italian else "degrees")
+    policy = notice.get("food_sensor")
+    if policy in FOOD_POLICIES and notice["kind"] in {"early", "target", "snooze"}:
+
+        def display(c):
+            return f"{(c * 9 / 5 + 32 if unit == 'F' else c):.1f}".rstrip("0").rstrip(".")
+
+        mean = policy == "food_mean"
+        subject = (
+            ("la media al cuore" if mean else "un punto al cuore")
+            if italian
+            else ("the mean core temperature" if mean else "one food point")
+        )
+        if notice["kind"] == "early":
+            goal = display(notice["target"])
+            msg = (
+                f"preavviso, {subject}: {value} {degrees}. Obiettivo: {goal} {degrees}"
+                if italian
+                else f"early alert, {subject}: {value} {degrees}. Target: {goal} {degrees}"
+            )
+        elif notice["kind"] == "snooze":
+            msg = (
+                f"{subject} resta a soglia o sopra: {value} {degrees}"
+                if italian
+                else f"{subject} is still at or above target: {value} {degrees}"
+            )
+        else:
+            msg = f"{subject} ha raggiunto {value} {degrees}" if italian else f"{subject} has reached {value} {degrees}"
+        stats = notice.get("food_stats") or {}
+        if stats.get("fresh_count") and stats.get("min") is not None and stats.get("max") is not None:
+            cold, hot = display(stats["min"]), display(stats["max"])
+            count, total = stats["fresh_count"], stats["total_count"]
+            if count < total:
+                msg += f". Punti aggiornati: {count} di {total}" if italian else f". Fresh food points: {count} of {total}"
+            msg += (
+                f". Il più freddo è a {cold} {degrees}, il più caldo a {hot} {degrees}"
+                if italian
+                else f". Coolest: {cold} {degrees}, warmest: {hot} {degrees}"
+            )
+        return f"{name}: {msg}."
     if notice["kind"] == "early":
         target = notice["target"] * 9 / 5 + 32 if unit == "F" else notice["target"]
         goal = f"{target:.1f}".rstrip("0").rstrip(".")

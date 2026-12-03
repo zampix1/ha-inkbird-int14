@@ -51,6 +51,14 @@ def boundary(states=None, entities=None, devices=None):
         "callback": lambda func: func,
         "Engine": MODULE.Engine,
         "number": MODULE.number,
+        "sensor_limits": MODULE.sensor_limits,
+        "within_limits": MODULE.within_limits,
+        "BAND_KINDS": MODULE.BAND_KINDS,
+        "CHAMBER_KINDS": MODULE.CHAMBER_KINDS,
+        **{
+            name: getattr(MODULE, name)
+            for name in ("FOOD_POLICIES", "MULTI_MODELS", "draft_food_source", "policy_reading", "sensor_groups", "valid_food_source")
+        },
         "announcement": MODULE.announcement,
         "plan": DELIVERY.plan,
         "send": DELIVERY.send,

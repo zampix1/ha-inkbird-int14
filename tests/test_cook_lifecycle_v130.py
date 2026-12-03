@@ -10,7 +10,9 @@ from test_cook_sessions import MODULE, Engine, device, readings
 
 def setup():
     engine = Engine()
-    engine.discover([device("station", "int14_bw"), device("handheld_a")])
+    station = device("station", "int14_bw")
+    station["layout"][0]["ambient_entity"] = "sensor.test_head"
+    engine.discover([station, device("handheld_a")])
     return engine
 
 
