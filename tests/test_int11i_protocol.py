@@ -380,6 +380,21 @@ def test_int11s_battery_capture_maps_only_the_case_and_probe() -> None:
     assert protocol.parse_int11s_battery_payload(bytes.fromhex("6264")) is None
 
 
+def test_int11s_settings_readback_replays_the_app_write() -> None:
+    protocol = _load_protocol_module()
+    captured_reply = bytes.fromhex("0d020110c43bc43b0a079bf90a6b0d021000000000000a079bf90a6b06240f0901003a")
+    captured_write = bytes.fromhex("0d010110c43bc43b0a079bf90a6b0d011000000000000a079bf90a6b0a23010900000000000000")
+    data = protocol.parse_int11s_settings(captured_reply)
+
+    assert data["advance"] == 9  # A 5 °C difference is 9 °F.
+    assert protocol.build_int11s_settings_command(data["food"], data["ambient"], data["advance"]) == captured_write
+    update = protocol.build_int11s_settings_command(data["food"], data["ambient"], data["advance"], target_c=35)
+    food, ambient, advance = protocol.split_frames(update, strict=True)
+    assert int.from_bytes(food[3:5], "little") == 9500  # 35 °C is 95 °F.
+    assert food[3:5] == food[5:7]
+    assert (ambient, advance) == tuple(protocol.split_frames(captured_write, strict=True)[1:])
+
+
 def test_diagnostic_snapshot_queries_exclude_clock_sync_and_settings() -> None:
     protocol = _load_protocol_module()
 

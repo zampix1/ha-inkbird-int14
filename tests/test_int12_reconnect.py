@@ -497,3 +497,26 @@ def test_int11s_direct_reads_update_temperatures_in_app_order_and_batteries(monk
         client.write_gatt_char.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+def test_int11s_retries_settings_after_a_handshake_failure(monkeypatch):
+    async def scenario():
+        runtime, _, _ = _runtime(monkeypatch, "int11s_b")
+        runtime._client = client = _client()
+        runtime.data["int11s_settings_stage"] = "authentication challenge"
+        runtime._init_int11s_settings = AsyncMock(side_effect=[TimeoutError(), None])
+
+        await runtime._try_int11s_settings(client)
+        assert runtime._int11s_settings_client is None
+        assert runtime.data["int11s_settings_error"] == "authentication challenge: TimeoutError"
+
+        await runtime._try_int11s_settings(client)
+        runtime._init_int11s_settings.assert_awaited_once_with(client)
+
+        runtime._int11s_next_settings_attempt = asyncio.get_running_loop().time() - 1
+        await runtime._try_int11s_settings(client)
+        assert runtime._int11s_settings_client is client
+        assert runtime.data["int11s_settings_stage"] == "ready"
+        assert runtime.data["int11s_settings_error"] is None
+
+    asyncio.run(scenario())

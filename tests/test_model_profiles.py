@@ -136,7 +136,7 @@ def test_transport_capabilities_are_not_overstated() -> None:
     assert models.model_profile("int31_bw").supports_authenticated_ble_diagnostics is False
 
 
-def test_int11s_ble_support_is_read_only() -> None:
+def test_int11s_does_not_enable_generic_write_services() -> None:
     models = _load_models_module()
     profile = models.model_profile("int11s_b")
 

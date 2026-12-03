@@ -57,6 +57,8 @@ RUNTIME_DIAGNOSTIC_KEYS = {
     "ble_last_connected_epoch_s",
     "ble_last_disconnected_epoch_s",
     "ble_last_session_seconds",
+    "int11s_settings_stage",
+    "int11s_settings_error",
     "live_temperature_channel_count",
     "model",
     "model_profile",

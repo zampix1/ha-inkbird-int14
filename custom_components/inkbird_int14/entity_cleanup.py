@@ -211,6 +211,10 @@ def expected_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[
         for channel in probe_layout.live_temperature_channels:
             unique_ids.add(f"{prefix}_{channel.live_entity_key}_temp")
 
+        if profile.key == INT11S_PROFILE_KEY:
+            unique_ids.add(f"{prefix}_target_high_command")
+            unique_ids.add(f"{prefix}_advance_command")
+
         if not writes_enabled:
             continue
         unique_ids.update(f"{prefix}_{key}" for key in PROBE_WRITE_SENSOR_KEYS)

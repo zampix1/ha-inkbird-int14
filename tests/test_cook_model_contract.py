@@ -65,6 +65,7 @@ def native_numbers():
         callback=lambda f: f,
         DOMAIN="inkbird_int14",
         CONF_NAME="name",
+        MODEL_INT11S_B="int11s_b",
         MODEL_INT14S_BW="int14s_bw",
     )
     exec(compile(tree, str(path), "exec"), scope)
@@ -111,6 +112,8 @@ def test_actual_native_numbers_do_not_promote_a_profile_to_normal_cook_writes(ke
     if key == "int14s_bw":
         assert len(numbers) == 4 * p.physical_probe_count
         assert all("_validate_lan_" in n._attr_unique_id and n._attr_entity_registry_enabled_default is False for n in numbers)
+    elif key == "int11s_b":
+        assert {n._attr_unique_id for n in numbers} == {"fixture_probe_1_target_high_command", "fixture_probe_1_advance_command"}
     elif p.write_support == "not_supported":
         assert not numbers
     else:

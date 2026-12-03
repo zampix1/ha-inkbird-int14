@@ -18,7 +18,7 @@ Modern Inkbird probes are not always one probe equals one temperature. Some prob
 | `int12e_bw` | `INT-12E-BW` | 2 | 10 | 10 | yes | no | no | community validated, read-only |
 | `int11i_b` | `INT-11I-B` | 1 | 1 | 1 | yes | no | no | experimental |
 | `int11p_b` | `INT-11P-B` | 1 | 2 | 0 | no | no | no | cataloged |
-| `int11s_b` | `INT-11S-B` | 1 | 5 | 5 | yes | no | no | experimental, read-only |
+| `int11s_b` | `INT-11S-B` | 1 | 5 | 5 | yes | no | no | experimental, target and pre-alert |
 | `int31_bw` | `INT-31-BW` | 1 | 5 | 0 | no | no | no | cataloged |
 | `int33_bw` | `INT-33-BW` | 3 | 13 | 0 | no | no | no | cataloged |
 
@@ -66,6 +66,8 @@ The charging case exposes a 13-byte `FF01` value through direct GATT reads. The 
 The five-byte `2A19` value carries the charging-case and probe battery percentages in its first two bytes, in that order. Home Assistant exposes both percentages as battery sensors. The case percentage matched the Inkbird app. The probe percentage has been decoded and observed in Home Assistant and still needs an app comparison.
 
 Select `INT-11S-B` and `BLE only` for a hardware test. The integration polls `FF01` and `2A19` and reconnects after a dropped session. Compare the temperatures and battery readings with the Inkbird app and check that live readings resume after the case disconnects.
+
+The **Food target temperature** and **Pre-alert offset** controls use the case's `FF02` characteristic. Set a high food target in the Inkbird app first. The case stores the target in hundredths of a degree Fahrenheit and the offset in whole degrees Fahrenheit. Home Assistant reads the settings back after each write. The integration waits for the Bluetooth session to settle before starting authentication.
 
 ## INT-12-BW BLE Fix In Testing
 

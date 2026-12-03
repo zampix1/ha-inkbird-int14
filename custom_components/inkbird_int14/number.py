@@ -8,7 +8,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_NAME, DOMAIN
-from .models import MODEL_INT14S_BW
+from .models import MODEL_INT11S_B, MODEL_INT14S_BW
 from .protocol import target_mode_has_threshold
 
 DEGREE_CODE_TO_INDEX = {
@@ -34,6 +34,14 @@ async def async_setup_entry(
 ) -> None:
     runtime = hass.data[DOMAIN][entry.entry_id]
     base_name = entry.data[CONF_NAME]
+    if runtime.profile.key == MODEL_INT11S_B:
+        async_add_entities(
+            [
+                Int11sSettingsNumber(runtime, base_name, pre_alert=False),
+                Int11sSettingsNumber(runtime, base_name, pre_alert=True),
+            ]
+        )
+        return
     if runtime.profile.key == MODEL_INT14S_BW:
         entities = [
             Int14sTargetValidationNumber(runtime, base_name, probe_layout.index, field, label, data_suffix, unique_suffix)
@@ -83,6 +91,37 @@ class Int14NumberBase(NumberEntity):
     @callback
     def _handle_update(self) -> None:
         self.async_write_ha_state()
+
+
+class Int11sSettingsNumber(Int14NumberBase):
+    """The high food target and pre-alert offset stored in the charging case."""
+
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_native_step = 1
+
+    def __init__(self, runtime, base_name: str, *, pre_alert: bool) -> None:
+        super().__init__(runtime, base_name)
+        self._pre_alert = pre_alert
+        suffix = "advance_command" if pre_alert else "target_high_command"
+        self._attr_unique_id = f"{runtime.address}_probe_1_{suffix}"
+        self._attr_name = "Pre-alert offset" if pre_alert else "Food target temperature"
+        self._attr_native_min_value = 0 if pre_alert else -10
+        self._attr_native_max_value = 141 if pre_alert else 100
+
+    @property
+    def available(self) -> bool:
+        return self.runtime.int11s_settings_available
+
+    @property
+    def native_value(self) -> float | None:
+        value = self.runtime.int11s_pre_alert_c if self._pre_alert else self.runtime.int11s_food_target_c
+        return round(value, 2) if value is not None else None
+
+    async def async_set_native_value(self, value: float) -> None:
+        if self._pre_alert:
+            await self.runtime.write_int11s_settings(pre_alert_c=value)
+        else:
+            await self.runtime.write_int11s_settings(target_c=value)
 
 
 class Int14sTargetValidationNumber(Int14NumberBase):

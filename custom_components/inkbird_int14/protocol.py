@@ -151,6 +151,39 @@ def build_pre_alarm_command(probe: int, advance_values: list[int]) -> bytes:
     return frame_bytes(raw)
 
 
+INT11S_SETTINGS_QUERY = bytes.fromhex("0202010202100124")
+
+
+def parse_int11s_settings(raw: bytes) -> dict[str, bytes | int]:
+    """Read the case's target records and whole Fahrenheit pre-alert offset."""
+    settings: dict[str, bytes | int] = {}
+    for frame in split_frames(raw, strict=True):
+        if len(frame) == 13 and frame[0] == 0x02:
+            if frame[1] == 0x01:
+                settings["food"] = frame
+            elif frame[1] == 0x10:
+                settings["ambient"] = frame
+        elif len(frame) == 6 and frame[:2] == b"\x24\x0f":
+            settings["advance"] = frame[2]
+    return settings
+
+
+def build_int11s_settings_command(food: bytes, ambient: bytes, advance_f: int, *, target_c: float | None = None) -> bytes:
+    """Preserve the case's settings outside the requested high target or offset."""
+    if food[:3] != b"\x02\x01\x10" or len(food) != 13:
+        raise ValueError("Set a high food target in the Inkbird app first")
+    if ambient[:2] != b"\x02\x10" or len(ambient) != 13:
+        raise ValueError("The case's ambient target record is missing")
+    if not 0 <= advance_f <= 255:
+        raise ValueError("The pre-alert offset is out of range")
+    if target_c is not None:
+        # The app writes the same value in both fields in high target mode.
+        target = round(target_c * 180 + 3200).to_bytes(2, "little", signed=True)
+        food = food[:3] + target * 2 + food[7:]
+    advance = bytes((0x23, 0x01, advance_f)) + bytes(7)
+    return bytes((len(food), 1)) + food[1:] + bytes((len(ambient), 1)) + ambient[1:] + bytes((len(advance),)) + advance
+
+
 def build_timer_command(probe: int, start_epoch_s: int, end_epoch_s: int, *, count_down: bool) -> bytes:
     flags = probe_mask(probe)
     if not count_down:
