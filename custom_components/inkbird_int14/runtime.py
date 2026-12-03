@@ -10,6 +10,7 @@ from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .auth import AUTH_CHALLENGE_REQUEST, auth_ack_ok, auth_challenge_from_frame, build_auth_response
@@ -40,9 +41,11 @@ from .models import (
     model_profile,
 )
 from .protocol import (
+    INT11S_SETTINGS_QUERY,
     build_calibration_command,
     build_calibration_dp_value,
     build_display_light_command,
+    build_int11s_settings_command,
     build_int14s_lan_target_dp_value,
     build_pre_alarm_command,
     build_pre_alarm_dp_value,
@@ -62,11 +65,13 @@ from .protocol import (
     parse_int11i_battery_payload,
     parse_int11i_temperature_payload,
     parse_int11s_battery_payload,
+    parse_int11s_settings,
     parse_int12_ble_notification,
     parse_int14s_lan_dps,
     parse_int14s_lan_target_dp_value,
     parse_multisensor_temperature_payload,
     parse_notification,
+    split_frames,
     target_mode_after_threshold_write,
     timer_epoch_values_plausible,
 )
@@ -84,6 +89,8 @@ CONTINUOUS_GATT_READ_TIMEOUT_SECONDS = 10
 BLE_DISCONNECT_TIMEOUT_SECONDS = 10
 WRITE_RETRY_DELAY_SECONDS = 1.0
 AUTH_TIMEOUT_SECONDS = 3.0
+INT11S_SETTINGS_SETTLE_SECONDS = 3
+INT11S_SETTINGS_RETRY_SECONDS = 30
 BATTERY_STALE_SECONDS = 6 * 60 * 60
 BLE_DIAGNOSTIC_CAPTURE_SECONDS = 8
 BLE_DIAGNOSTIC_AUTH_TIMEOUT_SECONDS = 5
@@ -127,6 +134,13 @@ class Int14Runtime:
         self._ble_disconnected = asyncio.Event()
         self._auth_challenge_event = asyncio.Event()
         self._auth_ack_event = asyncio.Event()
+        self._int11s_settings_lock = asyncio.Lock()
+        self._int11s_notify_client: BleakClient | None = None
+        self._int11s_settings_client: BleakClient | None = None
+        self._int11s_next_settings_attempt = 0.0
+        self._int11s_settings_packets: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+        self.int11s_food_target_c: float | None = None
+        self.int11s_pre_alert_c: float | None = None
         self._refresh_transport_state(notify=False)
 
     @property
@@ -315,6 +329,10 @@ class Int14Runtime:
                         finally:
                             if self._client is client:
                                 self._client = None
+                            if self._int11s_settings_client is client:
+                                self._int11s_settings_client = None
+                            if self._int11s_notify_client is client:
+                                self._int11s_notify_client = None
                             self._set_ble_connected(False)
                 await self._sleep_or_mode_change(self._ble_reconnect_delay_seconds)
             except asyncio.CancelledError:
@@ -398,7 +416,12 @@ class Int14Runtime:
                 except asyncio.TimeoutError:
                     pass
                 if client.is_connected and self.ble_enabled:
-                    await asyncio.wait_for(self._read_values(client, uuids), CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
+                    if self.profile.key == MODEL_INT11S_B:
+                        async with self._int11s_settings_lock:
+                            await asyncio.wait_for(self._read_values(client, uuids), CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
+                            await self._try_int11s_settings(client)
+                    else:
+                        await asyncio.wait_for(self._read_values(client, uuids), CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
             return
         if self.profile.continuous_gatt_polling:
             while client.is_connected and self.ble_enabled:
@@ -412,7 +435,10 @@ class Int14Runtime:
 
     async def _subscribe(self, client: BleakClient) -> None:
         if self.profile.key == MODEL_INT11S_B:
-            await self._read_initial_values(client)
+            async with self._int11s_settings_lock:
+                await self._read_initial_values(client)
+                self._int11s_next_settings_attempt = 0.0
+                await self._try_int11s_settings(client)
             return
         for service in client.services:
             if not service.uuid.lower().startswith("0000ff00"):
@@ -432,6 +458,115 @@ class Int14Runtime:
         await self._read_initial_values(client)
         await self._request_auth(client)
         await self._read_initial_values(client)
+
+    @property
+    def int11s_settings_available(self) -> bool:
+        client = self._int11s_settings_client
+        return bool(client is not None and client is self._client and client.is_connected and self.int11s_food_target_c is not None)
+
+    def _clear_int11s_settings_packets(self) -> None:
+        while not self._int11s_settings_packets.empty():
+            self._int11s_settings_packets.get_nowait()
+
+    async def _try_int11s_settings(self, client: BleakClient) -> None:
+        if client is not self._client or not client.is_connected or self._int11s_settings_client is client:
+            return
+        now = asyncio.get_running_loop().time()
+        if now < self._int11s_next_settings_attempt:
+            return
+        self._int11s_next_settings_attempt = now + INT11S_SETTINGS_RETRY_SECONDS
+        try:
+            async with asyncio.timeout(8):
+                await self._init_int11s_settings(client)
+        except Exception as exc:  # noqa: BLE001
+            stage = self.data.get("int11s_settings_stage", "starting")
+            self.data["int11s_settings_error"] = f"{stage}: {type(exc).__name__}"
+            _LOGGER.debug("INT-11S-B settings unavailable at %s: %r", stage, exc)
+        else:
+            self._int11s_settings_client = client
+            self.data["int11s_settings_stage"] = "ready"
+            self.data["int11s_settings_error"] = None
+        self._notify_listeners()
+
+    async def _init_int11s_settings(self, client: BleakClient) -> None:
+        self._clear_int11s_settings_packets()
+
+        def on_packet(_sender, data: bytearray) -> None:
+            if self._client is client and not self._int11s_settings_packets.full():
+                self._int11s_settings_packets.put_nowait(bytes(data))
+
+        if self._int11s_notify_client is not client:
+            self.data["int11s_settings_stage"] = "enable notifications"
+            await client.start_notify(WRITE_UUID, on_packet)
+            self._int11s_notify_client = client
+            # The case can ignore the challenge while its GATT session is still settling.
+            await asyncio.sleep(INT11S_SETTINGS_SETTLE_SECONDS)
+        self.data["int11s_settings_stage"] = "authentication challenge"
+        await client.write_gatt_char(WRITE_UUID, AUTH_CHALLENGE_REQUEST, response=False)
+        while (challenge := auth_challenge_from_frame(await self._int11s_settings_packets.get())) is None:
+            pass
+        self.data["int11s_settings_stage"] = "authentication acknowledgement"
+        await client.write_gatt_char(WRITE_UUID, build_auth_response(challenge), response=False)
+        while (ack := auth_ack_ok(await self._int11s_settings_packets.get())) is None:
+            pass
+        if not ack:
+            raise HomeAssistantError("The INT-11S-B rejected Bluetooth authentication")
+        self.data["int11s_settings_stage"] = "read settings"
+        await self._read_int11s_settings(client)
+
+    async def _read_int11s_settings(self, client: BleakClient) -> tuple[bytes, bytes, int]:
+        self._clear_int11s_settings_packets()
+        await client.write_gatt_char(WRITE_UUID, INT11S_SETTINGS_QUERY, response=False)
+        settings: dict[str, bytes | int] = {}
+        while True:
+            settings.update(parse_int11s_settings(await self._int11s_settings_packets.get()))
+            food, ambient, advance = (settings.get(key) for key in ("food", "ambient", "advance"))
+            if isinstance(food, bytes) and isinstance(ambient, bytes) and isinstance(advance, int):
+                break
+        target_f_hundredths = int.from_bytes(food[3:5], "little", signed=True)
+        self.int11s_food_target_c = (target_f_hundredths - 3200) / 180 if food[2] == 0x10 else None
+        self.int11s_pre_alert_c = advance / 1.8
+        self._notify_listeners()
+        return food, ambient, advance
+
+    async def write_int11s_settings(self, *, target_c: float | None = None, pre_alert_c: float | None = None) -> None:
+        async with self._int11s_settings_lock:
+            client = self._int11s_settings_client
+            if client is None or not self.int11s_settings_available:
+                raise HomeAssistantError("Connect to the INT-11S-B and set a high food target in the Inkbird app first")
+            stage = "read settings before write"
+            try:
+                async with asyncio.timeout(10):
+                    food, ambient, advance = await self._read_int11s_settings(client)
+                    if pre_alert_c is not None:
+                        advance = round(pre_alert_c * 1.8)
+                    payload = build_int11s_settings_command(food, ambient, advance, target_c=target_c)
+                    characteristic = client.services.get_characteristic(WRITE_UUID)
+                    if characteristic is None:
+                        raise HomeAssistantError("The INT-11S-B settings characteristic is missing")
+                    stage = "write settings"
+                    if characteristic.max_write_without_response_size >= len(payload):
+                        await client.write_gatt_char(characteristic, payload, response=False)
+                    else:
+                        for frame in split_frames(payload, strict=True):
+                            await client.write_gatt_char(characteristic, bytes((len(frame),)) + frame, response=False)
+                    stage = "confirm settings"
+                    confirmed_food, _, confirmed_advance = await self._read_int11s_settings(client)
+                    sent_food = split_frames(payload, strict=True)[0]
+                    if confirmed_food[2:7] != sent_food[2:7] or confirmed_advance != advance:
+                        raise HomeAssistantError("The INT-11S-B did not confirm the requested settings")
+            except (Exception, asyncio.CancelledError) as exc:
+                # The case may have applied the write. Recover by reading its current settings.
+                self._int11s_settings_client = None
+                self._int11s_next_settings_attempt = 0.0
+                self.int11s_food_target_c = None
+                self.int11s_pre_alert_c = None
+                self.data["int11s_settings_stage"] = stage
+                self.data["int11s_settings_error"] = f"{stage}: {type(exc).__name__}"
+                self._notify_listeners()
+                if isinstance(exc, (HomeAssistantError, asyncio.CancelledError)):
+                    raise
+                raise HomeAssistantError(f"Could not confirm the INT-11S-B settings: {exc or type(exc).__name__}") from exc
 
     async def _read_initial_values(self, client: BleakClient) -> None:
         uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else READ_ON_CONNECT_UUIDS
@@ -819,6 +954,12 @@ class Int14Runtime:
         if not self.profile.supports_ble_snapshot:
             self.data["last_ble_error"] = f"BLE snapshot not implemented for {self.profile.display_name}"
             self._notify_listeners()
+            return
+        if self.profile.key == MODEL_INT11S_B:
+            async with self._int11s_settings_lock:
+                if client.is_connected:
+                    await self._read_initial_values(client)
+                    self.data["last_ble_error"] = None
             return
         if self.profile.ble_auth_mode == AUTH_MODE_GATT_POLL:
             await self._read_initial_values(client)
