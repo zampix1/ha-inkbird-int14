@@ -116,11 +116,13 @@ def test_int14s_snapshot_path_omits_clock_sync_and_setting_builders() -> None:
 
 
 def test_unvalidated_protocol_state_entities_are_profile_gated() -> None:
-    binary_sensor = (ROOT / "custom_components" / "inkbird_int14" / "binary_sensor.py").read_text(encoding="utf-8")
+    component = ROOT / "custom_components" / "inkbird_int14"
+    binary_sensor = (component / "binary_sensor.py").read_text(encoding="utf-8")
+    cleanup = (component / "entity_cleanup.py").read_text(encoding="utf-8")
 
-    assert "supports_protocol_state" in binary_sensor
-    assert "DERIVED_PROBE_STATE_KEYS" in binary_sensor
-    assert "DERIVED_BASE_STATE_KEYS" in binary_sensor
+    assert "base_state_keys(runtime.profile)" in binary_sensor
+    assert "probe_state_keys(runtime.profile)" in binary_sensor
+    assert "supports_protocol_state" in cleanup
 
 
 def test_int14s_unit_write_validation_is_opt_in_and_narrow() -> None:

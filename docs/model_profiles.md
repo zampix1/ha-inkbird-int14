@@ -18,7 +18,7 @@ Modern Inkbird probes are not always one probe equals one temperature. Some prob
 | `int12e_bw` | `INT-12E-BW` | 2 | 10 | 10 | yes | no | no | community validated, read-only |
 | `int11i_b` | `INT-11I-B` | 1 | 1 | 1 | yes | no | no | experimental |
 | `int11p_b` | `INT-11P-B` | 1 | 2 | 0 | no | no | no | cataloged |
-| `int11s_b` | `INT-11S-B` | 1 | 5 | 0 | no | no | no | cataloged |
+| `int11s_b` | `INT-11S-B` | 1 | 5 | 5 | yes | no | no | experimental, read-only |
 | `int31_bw` | `INT-31-BW` | 1 | 5 | 0 | no | no | no | cataloged |
 | `int33_bw` | `INT-33-BW` | 3 | 13 | 0 | no | no | no | cataloged |
 
@@ -57,7 +57,15 @@ Cloud live data and cloud writes are not supported for any profile. Cloud histor
 
 Cataloged profiles are selectable only so owners can report the exact model and so Home Assistant creates the right device identity while testing. They do not enable live BLE parsing, Tuya LAN, cloud history or writes yet.
 
-`INT-11S-B`, `INT-31-BW` and `INT-33-BW` remain in this conservative state because the vendor app contains dedicated product/model definitions for them. That is useful evidence for naming and expected channel layout, but not enough to reuse another model's parser safely.
+`INT-31-BW` and `INT-33-BW` remain in this state pending hardware captures.
+
+## INT-11S-B Experimental BLE
+
+The charging case exposes a 13-byte `FF01` value through direct GATT reads. The value holds an internal summary, four food slots, ambient temperature and a trailing status byte. The app comparison puts the food sensors in wire-slot order 4, 1, 3, 2 from the tip inward. The food fields are little-endian Fahrenheit hundredths and ambient is in Fahrenheit tenths.
+
+The five-byte `2A19` value carries the charging-case and probe battery percentages in its first two bytes, in that order. Home Assistant exposes both percentages as battery sensors. The case percentage matched the Inkbird app. The probe percentage has been decoded and observed in Home Assistant and still needs an app comparison.
+
+Select `INT-11S-B` and `BLE only` for a hardware test. The integration polls `FF01` and `2A19` and reconnects after a dropped session. Compare the temperatures and battery readings with the Inkbird app and check that live readings resume after the case disconnects.
 
 ## INT-12-BW BLE Fix In Testing
 

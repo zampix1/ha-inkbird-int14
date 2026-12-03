@@ -83,7 +83,7 @@ def test_modern_multi_sensor_layouts_match_app_model_family() -> None:
         "int14s_bw": (4, 20, 20),
         "int12e_bw": (2, 10, 10),
         "int33_bw": (3, 13, 0),
-        "int11s_b": (1, 5, 0),
+        "int11s_b": (1, 5, 5),
         "int14_bw": (4, 8, 8),
     }
     for profile_key, (physical_probes, expected_channels, mapped_channels) in cases.items():
@@ -95,7 +95,7 @@ def test_modern_multi_sensor_layouts_match_app_model_family() -> None:
 
 def test_cataloged_profiles_do_not_expose_live_channels() -> None:
     models = _load_models_module()
-    for profile_key in ("int11s_b", "int31_bw", "int33_bw"):
+    for profile_key in ("int11p_b", "int31_bw", "int33_bw"):
         profile = models.model_profile(profile_key)
         assert profile.support_status == "cataloged"
         assert profile.has_live_runtime_data is False
@@ -122,7 +122,7 @@ def test_transport_capabilities_are_not_overstated() -> None:
     assert models.model_profile("int11i_b").continuous_gatt_polling is True
     assert models.model_profile("int11i_b").ble_auth_mode == models.AUTH_MODE_GATT_POLL
     assert models.model_profile("int11p_b").write_support == "not_supported"
-    for profile_key in ("int11s_b", "int31_bw", "int33_bw"):
+    for profile_key in ("int11p_b", "int31_bw", "int33_bw"):
         profile = models.model_profile(profile_key)
         assert profile.support_status == "cataloged"
         assert profile.supports_ble_snapshot is False
@@ -134,6 +134,23 @@ def test_transport_capabilities_are_not_overstated() -> None:
     assert models.model_profile("int14s_bw").supports_authenticated_ble_diagnostics is True
     assert models.model_profile("int12e_bw").supports_authenticated_ble_diagnostics is False
     assert models.model_profile("int31_bw").supports_authenticated_ble_diagnostics is False
+
+
+def test_int11s_ble_support_is_read_only() -> None:
+    models = _load_models_module()
+    profile = models.model_profile("int11s_b")
+
+    assert profile.support_status == "experimental"
+    assert profile.ble_auth_mode == models.AUTH_MODE_GATT_POLL
+    assert profile.supports_ble_snapshot
+    assert profile.continuous_gatt_polling
+    assert profile.supports_ble_diagnostics
+    assert not profile.supports_authenticated_ble_diagnostics
+    assert not profile.supports_lan
+    assert not profile.supports_cloud_history
+    assert not profile.supports_base_temperature
+    assert not profile.supports_protocol_state
+    assert profile.write_support == "not_supported"
 
 
 def test_int12e_ble_read_path_is_community_validated_and_write_blocked() -> None:

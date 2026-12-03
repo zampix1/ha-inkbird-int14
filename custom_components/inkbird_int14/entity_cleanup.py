@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Protocol
 
 MAX_KNOWN_PHYSICAL_PROBES = 4
+INT11S_PROFILE_KEY = "int11s_b"
 INT14S_PROFILE_KEY = "int14s_bw"
 
 KNOWN_TEMPERATURE_ENTITY_KEYS = {
@@ -59,6 +61,24 @@ DERIVED_BASE_STATE_KEYS = {
     "base_battery_report_suspect",
     "probe_battery_report_suspect",
 }
+INT11S_DIAGNOSTIC_SENSOR_KEYS = {
+    "transport_mode",
+    "model",
+    "model_profile",
+    "model_support_status",
+    "probe_count",
+    "temperature_channel_count",
+    "live_temperature_channel_count",
+    "probe_layout_summary",
+    "active_transport",
+    "ble_poll_seconds",
+    "last_transport",
+    "last_ble_update_epoch_s",
+    "last_ble_error",
+    "last_sender",
+    "last_raw_len",
+    "last_raw_prefix",
+}
 PROBE_WRITE_SENSOR_KEYS = {
     "target_high_temp",
     "target_low_temp",
@@ -112,6 +132,23 @@ class ModelProfileLike(Protocol):
     def has_live_runtime_data(self) -> bool: ...
 
 
+def base_state_keys(profile: ModelProfileLike) -> set[str]:
+    if profile.key == INT11S_PROFILE_KEY:
+        return {"ble_enabled", "ble_connected"}
+    return BASE_PROTOCOL_STATE_KEYS if profile.supports_protocol_state else DERIVED_BASE_STATE_KEYS
+
+
+def probe_state_keys(profile: ModelProfileLike) -> set[str]:
+    if profile.key == INT11S_PROFILE_KEY:
+        return set()
+    return PROBE_PROTOCOL_STATE_KEYS if profile.supports_protocol_state else DERIVED_PROBE_STATE_KEYS
+
+
+def supported_diagnostic_sensor_keys(profile: ModelProfileLike, diagnostic_keys: Iterable[str]) -> set[str]:
+    keys = set(diagnostic_keys)
+    return keys & INT11S_DIAGNOSTIC_SENSOR_KEYS if profile.key == INT11S_PROFILE_KEY else keys
+
+
 def _known_profile_unique_ids(address: str, max_probe_count: int) -> set[str]:
     unique_ids = {
         f"{address}_base_temp",
@@ -139,10 +176,7 @@ def _known_profile_unique_ids(address: str, max_probe_count: int) -> set[str]:
 def expected_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[str]:
     """Return profile-dependent IDs that the current setup is expected to create."""
     unique_ids = {f"{address}_transport_mode"}
-    unique_ids.update(f"{address}_{key}" for key in DERIVED_BASE_STATE_KEYS)
-
-    if profile.supports_protocol_state:
-        unique_ids.update(f"{address}_{key}" for key in BASE_PROTOCOL_STATE_KEYS)
+    unique_ids.update(f"{address}_{key}" for key in base_state_keys(profile))
 
     if profile.supports_ble_snapshot:
         unique_ids.add(f"{address}_request_snapshot")
@@ -173,9 +207,7 @@ def expected_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[
     for probe_layout in profile.probe_layout:
         prefix = f"{address}_probe_{probe_layout.index}"
         unique_ids.add(f"{prefix}_battery")
-        unique_ids.update(f"{prefix}_{key}" for key in DERIVED_PROBE_STATE_KEYS)
-        if profile.supports_protocol_state:
-            unique_ids.update(f"{prefix}_{key}" for key in PROBE_PROTOCOL_STATE_KEYS)
+        unique_ids.update(f"{prefix}_{key}" for key in probe_state_keys(profile))
         for channel in probe_layout.live_temperature_channels:
             unique_ids.add(f"{prefix}_{channel.live_entity_key}_temp")
 
@@ -192,9 +224,12 @@ def expected_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[
     return unique_ids
 
 
-def obsolete_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[str]:
+def obsolete_profile_unique_ids(address: str, profile: ModelProfileLike, *, diagnostic_keys: Iterable[str] = ()) -> set[str]:
     """Return only known integration IDs that are incompatible with the profile."""
     max_probe_count = max(MAX_KNOWN_PHYSICAL_PROBES, profile.physical_probe_count)
     known = _known_profile_unique_ids(address, max_probe_count)
     expected = expected_profile_unique_ids(address, profile)
+    base_diagnostics = set(diagnostic_keys)
+    known.update(f"{address}_{key}" for key in base_diagnostics)
+    expected.update(f"{address}_{key}" for key in supported_diagnostic_sensor_keys(profile, base_diagnostics))
     return known - expected

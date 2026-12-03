@@ -66,6 +66,42 @@ def test_cataloged_profile_cleanup_removes_old_live_entities_and_writes() -> Non
     assert f"{address}_ble_enabled" not in obsolete
 
 
+def test_int11s_cleanup_removes_inapplicable_diagnostics_and_keeps_probe_entities() -> None:
+    models, cleanup = _load_models_and_cleanup()
+    profile = models.model_profile("int11s_b")
+    diagnostic_keys = {
+        "active_transport",
+        "ble_poll_seconds",
+        "transport_mode",
+        "battery_report_quality",
+        "ble_auth_ok",
+        "ble_debug_last_error",
+        "display_light",
+        "local_lan_available",
+        "target_write_validation_status",
+        "unit",
+    }
+    kept_diagnostics = {"active_transport", "ble_poll_seconds", "transport_mode"}
+
+    assert cleanup.supported_diagnostic_sensor_keys(profile, diagnostic_keys) == kept_diagnostics
+    assert cleanup.base_state_keys(profile) == {"ble_enabled", "ble_connected"}
+    assert cleanup.probe_state_keys(profile) == set()
+    obsolete = cleanup.obsolete_profile_unique_ids("REDACTED", profile, diagnostic_keys=diagnostic_keys)
+    assert {f"REDACTED_{key}" for key in diagnostic_keys - kept_diagnostics} <= obsolete
+    assert {"REDACTED_battery_data_stale", "REDACTED_cloud_enabled", "REDACTED_probe_1_battery_report_suspect"} <= obsolete
+    kept_entities = kept_diagnostics | {
+        "ble_connected",
+        "capture_ble_diagnostics",
+        "request_snapshot",
+        "probe_1_ambient_temp",
+        "base_battery",
+        "probe_1_battery",
+    }
+    kept_entities.update(f"probe_1_food_{index}_temp" for index in range(1, 5))
+    assert obsolete.isdisjoint(f"REDACTED_{key}" for key in kept_entities)
+    assert cleanup.supported_diagnostic_sensor_keys(models.model_profile("int14_bw"), diagnostic_keys) == diagnostic_keys
+
+
 def test_tested_int14_profile_keeps_existing_baseline_ids() -> None:
     models, cleanup = _load_models_and_cleanup()
     profile = models.model_profile("int14_bw")

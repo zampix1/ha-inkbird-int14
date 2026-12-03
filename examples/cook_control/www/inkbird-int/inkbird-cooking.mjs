@@ -67,8 +67,9 @@ function ratedRange(r,id,oven=id==='ambient') {
   const published=oven?r.c.chamber_limits_c:r.c.food_limits_c;
   if(Array.isArray(published) && published.length===2 && published.every(finite) && published[0]<published[1])return published;
   const model=modelKey(r);
-  if(id==='ambient' && supportsHead(r) && ['int12bw','int14bw','int14sbw','int12ebw'].includes(model))return [0,300];
+  if(id==='ambient' && supportsHead(r) && ['int12bw','int14bw','int14sbw','int12ebw','int11sb'].includes(model))return [0,300];
   if(id==='temperature' && ['int12bw','int14bw','int11ib'].includes(model))return [-10,100];
+  if(/^food_[1-4]$/.test(id) && model==='int11sb')return [-10,100];
   if((/^food_[1-4]$/.test(id) || foodPolicies.includes(id)) && ['int14sbw','int12ebw'].includes(model))return [-10,100];
   return model==='iht2pb' && ['1','2','3'].includes(String(r.l.id)) && id==='temperature'?[-50,300]:null;
 }

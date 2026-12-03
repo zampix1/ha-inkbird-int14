@@ -74,6 +74,7 @@ def discover(hass):
         "INT-12I-BW": ("int12i_bw", (pair,) * 2),
         "INT-12E-BW": ("int12e_bw", (multi,) * 2),
         "INT-11I-B": ("int11i_b", (core,)),
+        "INT-11S-B": ("int11s_b", (multi,)),
     }
     groups = {}
     registry = er.async_get(hass)
@@ -103,7 +104,7 @@ def discover(hass):
             matches = [e.entity_id for e in entities if (e.unique_id or "").endswith(suffix) and e.entity_id.startswith(domain + ".")]
             return matches[0] if len(matches) == 1 else None
 
-        read_only_int = model in {"int14s_bw", "int12e_bw", "int11i_b"}
+        read_only_int = model in {"int14s_bw", "int12e_bw", "int11i_b", "int11s_b"}
         layout = []
         for index, keys in enumerate(schema, 1):
             sensors = []
@@ -181,7 +182,7 @@ def discover(hass):
                     )
                     if model == "int14_bw" or domain in {"sensor", "binary_sensor"}
                     if not read_only_int or suffix in {"_base_battery", "_ble_connected", "_active_transport", "_base_temp"}
-                    if suffix != "_base_temp" or model != "int11i_b"
+                    if suffix != "_base_temp" or model not in {"int11i_b", "int11s_b"}
                     if (entity := find(suffix, domain))
                 ],
             }

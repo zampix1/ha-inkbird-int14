@@ -32,6 +32,7 @@ from .models import (
     AUTH_MODE_SCAN_ONLY,
     DEFAULT_MODEL,
     MODEL_INT11I_B,
+    MODEL_INT11S_B,
     MODEL_INT12_BW,
     MODEL_INT12E_BW,
     MODEL_INT14S_BW,
@@ -60,6 +61,7 @@ from .protocol import (
     parse_cloud_dps,
     parse_int11i_battery_payload,
     parse_int11i_temperature_payload,
+    parse_int11s_battery_payload,
     parse_int12_ble_notification,
     parse_int14s_lan_dps,
     parse_int14s_lan_target_dp_value,
@@ -73,12 +75,13 @@ _LOGGER = logging.getLogger(__name__)
 
 NOTIFY_UUIDS = {LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID}
 READ_ON_CONNECT_UUIDS = (LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID)
+BLE_DISCONNECT_CALLBACK_MODELS = {MODEL_INT11S_B, MODEL_INT12_BW}
 SESSION_SECONDS = 20
 RECONNECT_DELAY_SECONDS = 25
 CONTINUOUS_GATT_RECONNECT_DELAY_SECONDS = 5
-INT12_SUBSCRIBE_TIMEOUT_SECONDS = 30
-INT12_READ_TIMEOUT_SECONDS = 10
-INT12_DISCONNECT_TIMEOUT_SECONDS = 10
+BLE_SESSION_SETUP_TIMEOUT_SECONDS = 30
+CONTINUOUS_GATT_READ_TIMEOUT_SECONDS = 10
+BLE_DISCONNECT_TIMEOUT_SECONDS = 10
 WRITE_RETRY_DELAY_SECONDS = 1.0
 AUTH_TIMEOUT_SECONDS = 3.0
 BATTERY_STALE_SECONDS = 6 * 60 * 60
@@ -295,8 +298,8 @@ class Int14Runtime:
                             continue
                         self._client = client
                         self._set_ble_connected(True)
-                        if self.profile.key == MODEL_INT12_BW:
-                            await asyncio.wait_for(self._subscribe(client), INT12_SUBSCRIBE_TIMEOUT_SECONDS)
+                        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+                            await asyncio.wait_for(self._subscribe(client), BLE_SESSION_SETUP_TIMEOUT_SECONDS)
                         else:
                             await self._subscribe(client)
                         if self.request_init_on_connect:
@@ -305,8 +308,8 @@ class Int14Runtime:
                     finally:
                         try:
                             if client.is_connected:
-                                if self.profile.key == MODEL_INT12_BW:
-                                    await asyncio.wait_for(client.disconnect(), INT12_DISCONNECT_TIMEOUT_SECONDS)
+                                if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+                                    await asyncio.wait_for(client.disconnect(), BLE_DISCONNECT_TIMEOUT_SECONDS)
                                 else:
                                     await client.disconnect()
                         finally:
@@ -354,7 +357,7 @@ class Int14Runtime:
         from homeassistant.components import bluetooth
 
         device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
-        if self.profile.key == MODEL_INT12_BW:
+        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
             self.data["ble_last_connect_attempt_epoch_s"] = int(time.time())
             disconnected = asyncio.Event()
 
@@ -365,7 +368,7 @@ class Int14Runtime:
             try:
                 if device is None:
                     self.data["ble_last_connect_error"] = "device_not_seen"
-                    raise RuntimeError("INT-12-BW is not visible to a connectable Home Assistant Bluetooth scanner")
+                    raise RuntimeError(f"{self.profile.app_model} is not visible to a connectable Home Assistant Bluetooth scanner")
                 # Return after one timeout/connect error, then ask HA for a fresh
                 # device on the next cycle. The connector still handles transient errors.
                 client = await establish_connection(
@@ -385,7 +388,8 @@ class Int14Runtime:
         return await establish_connection(BleakClient, device, self.profile.app_model, max_attempts=4, timeout=20.0)
 
     async def _listen(self, client: BleakClient) -> None:
-        if self.profile.key == MODEL_INT12_BW:
+        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+            uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else (LIVE_UUID, STATE_UUID, BATTERY_UUID)
             disconnected = self._ble_disconnected
             while client.is_connected and self.ble_enabled:
                 try:
@@ -394,7 +398,7 @@ class Int14Runtime:
                 except asyncio.TimeoutError:
                     pass
                 if client.is_connected and self.ble_enabled:
-                    await asyncio.wait_for(self._read_values(client, (LIVE_UUID, STATE_UUID, BATTERY_UUID)), INT12_READ_TIMEOUT_SECONDS)
+                    await asyncio.wait_for(self._read_values(client, uuids), CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
             return
         if self.profile.continuous_gatt_polling:
             while client.is_connected and self.ble_enabled:
@@ -407,6 +411,9 @@ class Int14Runtime:
             await asyncio.sleep(1)
 
     async def _subscribe(self, client: BleakClient) -> None:
+        if self.profile.key == MODEL_INT11S_B:
+            await self._read_initial_values(client)
+            return
         for service in client.services:
             if not service.uuid.lower().startswith("0000ff00"):
                 continue
@@ -427,7 +434,8 @@ class Int14Runtime:
         await self._read_initial_values(client)
 
     async def _read_initial_values(self, client: BleakClient) -> None:
-        await self._read_values(client, READ_ON_CONNECT_UUIDS)
+        uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else READ_ON_CONNECT_UUIDS
+        await self._read_values(client, uuids)
 
     async def _read_values(self, client: BleakClient, uuids: tuple[str, ...]) -> None:
         for uuid in uuids:
@@ -762,7 +770,9 @@ class Int14Runtime:
             "hex": value.hex()[:BLE_DIAGNOSTIC_HEX_LIMIT],
         }
         if uuid.lower() == LIVE_UUID:
-            candidate = parse_multisensor_temperature_payload(value, self.profile.physical_probe_count)
+            candidate = parse_multisensor_temperature_payload(
+                value, self.profile.physical_probe_count, includes_base_temperature=self.profile.key != MODEL_INT11S_B
+            )
             if candidate is not None:
                 item["multisensor_candidate"] = candidate
         return item
@@ -1402,23 +1412,30 @@ class Int14Runtime:
             if len(notifications) < BLE_DIAGNOSTIC_MAX_NOTIFICATIONS:
                 notifications.append(self._ble_diagnostic_value(sender_text, raw))
                 self.data["ble_write_validation_notification_count"] = len(notifications)
-        if challenge := auth_challenge_from_frame(raw):
+        if self.profile.key != MODEL_INT11S_B and (challenge := auth_challenge_from_frame(raw)):
             response = build_auth_response(challenge)
             self.data["last_ble_auth_challenge_epoch_s"] = int(time.time())
             self.data["last_ble_auth_challenge_len"] = len(challenge)
             self.data["last_ble_auth_response_len"] = len(response)
             self._auth_challenge_event.set()
             self.hass.async_create_task(self._send_auth_response(response))
-        if (ok := auth_ack_ok(raw)) is not None:
+        if self.profile.key != MODEL_INT11S_B and (ok := auth_ack_ok(raw)) is not None:
             self.data["ble_auth_ok"] = ok
             self.data["last_ble_auth_ack_epoch_s"] = int(time.time())
             self.data["last_ble_auth_ack_hex"] = raw.hex()
             if ok:
                 self.data["last_ble_auth_error"] = None
             self._auth_ack_event.set()
-        parsed = parse_int12_ble_notification(raw, sender_text) if self.profile.key == MODEL_INT12_BW else parse_notification(raw)
-        if self.profile.key in {MODEL_INT12E_BW, MODEL_INT14S_BW} and "ff01" in sender_text:
-            current = parse_multisensor_temperature_payload(raw, self.profile.physical_probe_count)
+        if self.profile.key == MODEL_INT11S_B:
+            parsed = {"raw_hex": raw.hex(), "frames": []}
+        elif self.profile.key == MODEL_INT12_BW:
+            parsed = parse_int12_ble_notification(raw, sender_text)
+        else:
+            parsed = parse_notification(raw)
+        if self.profile.key in {MODEL_INT11S_B, MODEL_INT12E_BW, MODEL_INT14S_BW} and "ff01" in sender_text:
+            current = parse_multisensor_temperature_payload(
+                raw, self.profile.physical_probe_count, includes_base_temperature=self.profile.supports_base_temperature
+            )
             if current:
                 parsed["frames"].append(
                     {
@@ -1427,13 +1444,18 @@ class Int14Runtime:
                         **current,
                     }
                 )
-        elif self.profile.key == MODEL_INT12E_BW and "2a19" in sender_text:
-            battery = parse_battery_payload(raw, self.profile.physical_probe_count)
+        elif self.profile.key in {MODEL_INT11S_B, MODEL_INT12E_BW} and "2a19" in sender_text:
+            if self.profile.key == MODEL_INT11S_B:
+                battery = parse_int11s_battery_payload(raw)
+                transport = "raw_2a19_int11s"
+            else:
+                battery = parse_battery_payload(raw, self.profile.physical_probe_count)
+                transport = "raw_2a19_int12e"
             if battery:
                 parsed["frames"].append(
                     {
                         "name": "battery_candidate",
-                        "transport": "raw_2a19_int12e",
+                        "transport": transport,
                         "raw_hex": raw.hex(),
                         **battery,
                     }
@@ -1492,7 +1514,10 @@ class Int14Runtime:
                 if idx > self.probe_count:
                     continue
                 self.data[f"probe_{idx}_battery"] = value
-            self._classify_battery_report()
+            if self.profile.key == MODEL_INT11S_B:
+                self.data["battery_report_quality"] = "fresh"
+            else:
+                self._classify_battery_report()
         elif frame.get("name") == "state_candidate":
             self.data["last_transport"] = frame.get("transport")
             self.data["base_charging"] = frame.get("base_charging")

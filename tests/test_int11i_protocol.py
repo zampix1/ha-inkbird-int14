@@ -371,6 +371,15 @@ def test_int12e_capture_decodes_station_and_two_probe_batteries() -> None:
     assert parsed == {"base_power": 82, "probe_battery": {1: 100, 2: 100}}
 
 
+def test_int11s_battery_capture_maps_only_the_case_and_probe() -> None:
+    protocol = _load_protocol_module()
+
+    assert protocol.parse_int11s_battery_payload(bytes.fromhex("6264000000")) == {"base_power": 98, "probe_battery": {1: 100}}
+    assert protocol.parse_int11s_battery_payload(bytes.fromhex("627f000000")) == {"base_power": 98, "probe_battery": {1: None}}
+    assert protocol.parse_int11s_battery_payload(bytes.fromhex("ff00000000")) == {"base_power": None, "probe_battery": {1: 0}}
+    assert protocol.parse_int11s_battery_payload(bytes.fromhex("6264")) is None
+
+
 def test_diagnostic_snapshot_queries_exclude_clock_sync_and_settings() -> None:
     protocol = _load_protocol_module()
 
