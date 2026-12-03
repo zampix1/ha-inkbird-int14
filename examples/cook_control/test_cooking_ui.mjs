@@ -718,7 +718,83 @@ async function groupedProbeTests(page,{action,fld,row,requests,latest,snap}) {
     assert.ok(!('food_sensor' in req.payload.settings) && !('chamber_band' in req.payload.settings),'Defaults and legacy backends send neither key');
     await noHardware();
   }
+  await historySensorReuseTests(page,{reset,action,fld,row,requests,latest,rule});
   console.log('PASS grouped probes: IHT tip and wired channels, four paired INT14 probes, individual point freshness, simultaneous food/chamber rules, C/F round trips and legacy writes.');
+}
+async function historySensorReuseTests(page,{reset,action,fld,row,requests,latest,rule}) {
+  const next=()=>action('next').click(),cancel=()=>action('cancel').click(),food=fld('food_sensor'),chamber=fld('chamber_enabled');
+  const review=page.locator('.cook-review');
+  const noWrites=async()=>{
+    assert.deepEqual(await requests(),[]);assert.deepEqual(await page.evaluate(()=>window.services),[]);
+  };
+  const reuse=async(dish)=>{
+    await page.evaluate(dish=>{
+      const p=window.panel, now=Math.floor(Date.now()/1000);
+      p.history=null;p.historyFilters={};p.historyFilterInputs={};
+      p.data.history=[{id:'archive',device_id:'multi',device_name:'Multi',name:'Cena',started:now-7200,ended:null,
+        dishes:[{channel:'3',name:'Bistecca',target:54,started:now-3600,ended:now-600,outcome:'finished',...dish}]}];
+      history.replaceState(null,'','/dashboard/history');p.setConfig({history:true});
+      window.addEventListener('location-changed',()=>p.setConfig({}),{once:true});
+    },dish);
+    await page.locator('[data-history-finished="archive"]').click();await page.waitForURL('**/dashboard/cook');
+    assert.equal(await fld('dish').inputValue(),'Bistecca');
+    assert.equal(await page.evaluate(()=>sessionStorage.getItem('inkbird-cook-draft')),null,'The handoff is one-shot');
+    await next();assert.equal(await fld('armed').isChecked(),false);await noWrites();
+  };
+  const range={source:'ambient',low:90,high:120,delay:4,margin:0.75};
+  for(const [unit,b] of [['C',rule],['F',range]]) {
+    await reset(unit);await reuse({food_sensor:'food_2',chamber_band:b});
+    assert.equal(await fld('assignment').inputValue(),'["multi","3"]');assert.equal(await food.inputValue(),'food_2');
+    assert.equal(await chamber.isChecked(),true);
+    if(unit==='C'){
+      assert.equal(await fld('chamber_mode').inputValue(),'target');
+      assert.equal(await fld('chamber_target').inputValue(),'110');assert.equal(await fld('chamber_tolerance').inputValue(),'5');
+    }else{
+      assert.equal(await fld('chamber_mode').inputValue(),'range');
+      assert.equal(await fld('chamber_low').inputValue(),'194');assert.equal(await fld('chamber_high').inputValue(),'248');
+    }
+    await next();const summary=await review.innerText();
+    assert.match(summary,/Cuore 2/);assert.match(summary,/Spenti/);assert.match(summary,/Testa esterna \(camera\)/);
+    assert.ok(summary.includes(unit==='C'?'110.0°C ± 5 °C (105.0°C – 115.0°C)':'194.0°F – 248.0°F'));
+    await noWrites();assert.equal(await page.evaluate(()=>window.panel.data.devices[2].channels[3].started),undefined);
+    if(unit==='C'){await cancel();await noWrites();}
+    else {
+      await action('submit').click();const command=await latest();assert.equal(command.action,'start_dish');
+      assert.equal(command.payload.settings.food_sensor,'food_2');assert.equal(command.payload.settings.armed,false);
+      assert.deepEqual(command.payload.settings.chamber_band,b);assert.equal((await requests()).length,1);
+      assert.deepEqual(await page.evaluate(()=>window.services),[]);
+    }
+  }
+  for(const id of ['food_3','food_4',null]) {
+    await reset();await reuse({food_sensor:id,chamber_band:rule});
+    assert.equal(await food.inputValue(),'','Never silently use the first core point');
+    assert.equal(await chamber.isChecked(),false);await next();assert.match(await page.getByRole('alert').innerText(),/Scegli un punto/);
+    await food.selectOption('food_1');await next();assert.match(await page.getByRole('alert').innerText(),/senza di essi/);
+    await fld('skipHistoryChamber').check();await next();assert.match(await review.innerText(),/Cuore 1/);
+    assert.doesNotMatch(await review.innerText(),/Testa esterna/);await cancel();await noWrites();
+  }
+  await reset();await reuse({channel:'1',food_sensor:'food_2',chamber_band:rule});
+  assert.equal(await fld('assignment').inputValue(),'','Do not redirect a busy recorded probe to a free one');
+  assert.match(await page.locator('.cook-form').innerText(),/sonda dello storico non è disponibile/);
+  await fld('assignment').selectOption('["multi","3"]');assert.equal(await food.inputValue(),'');
+  assert.equal(await chamber.isChecked(),false);await cancel();await noWrites();
+  await reset();await page.evaluate(()=>window.panel.data.devices[2].layout[2].temperature_sensors=
+    window.panel.data.devices[2].layout[2].temperature_sensors.filter(s=>s.id!=='ambient'));
+  await reuse({food_sensor:'food_2',chamber_band:rule});assert.equal(await food.inputValue(),'food_2');
+  assert.equal(await chamber.count(),0);assert.equal(await fld('skipHistoryChamber').isChecked(),false);
+  await next();assert.match(await page.getByRole('alert').innerText(),/senza di essi/);await cancel();await noWrites();
+
+  await reset();await page.evaluate(()=>{
+    const p=window.panel,d=p.data.devices[2],now=Math.floor(Date.now()/1000);
+    d.recent=[-60,-40,-20,0].map((dt,i)=>({at:now+dt,channels:{'1':{temperature:95,sensor_readings:{
+      food_1:{value:95,epoch:now+dt},food_2:{value:45+i,epoch:now+dt-(i===1?300:0)}}}}}));
+    p.render(true);
+  });
+  const graph=row('multi','1').locator('[data-section^="trend:"] svg.spark');
+  assert.match(await graph.getAttribute('aria-label'),/Cuore 2/);
+  const path=await graph.locator('path').last().getAttribute('d');
+  assert.deepEqual(path.match(/[ML]/g),['M','M','L'],'A stale archived food point must break the live trend, not use a sibling or flat temperature');
+  console.log('PASS history reuse: real archive button through review, unarmed/no writes, exact chamber modes, explicit incompatible selections, point-aware trend gaps.');
 }
 if(process.argv.includes('--browser')) await browserTests();
 
