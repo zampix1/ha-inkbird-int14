@@ -8,6 +8,7 @@ FRESH_SECONDS = 120
 READY_SECONDS = 30
 SAMPLE_SECONDS = 30
 DEFAULT_HOURS = 24
+BUILTIN_STEAK_SETTINGS = {"target": 54, "early_delta_c": 5}
 
 
 def duration_hours(value):
@@ -21,6 +22,7 @@ def channel_defaults(name, generation=0):
     return {
         "name": name,
         "target": 0,
+        "early_delta_c": 0,
         "armed": False,
         "generation": generation,
         "alerted": None,
@@ -36,7 +38,7 @@ def number(value):
     try:
         result = float(value)
         return result if math.isfinite(result) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -45,8 +47,85 @@ def fresh(reading, now):
     return epoch is not None and -60 <= now - epoch <= FRESH_SECONDS and number(reading.get("temperature")) is not None
 
 
+FOOD_POINTS = {"temperature", "food_1", "food_2", "food_3", "food_4"}
+CHAMBER_KINDS = {"chamber_high", "chamber_low"}
+
+
+def sensor_groups(layout):
+    if "temperature_sensors" not in layout:
+        return {"temperature": "food", **({"ambient": "ambient"} if layout.get("ambient_entity") else {})}
+    return {
+        s["id"]: s["group"]
+        for s in layout["temperature_sensors"] or ()
+        if s.get("entity")
+        and ((s.get("group") == "food" and s.get("id") in FOOD_POINTS) or (s.get("group") == "ambient" and s.get("id") == "ambient"))
+    }
+
+
+def first_food(groups):
+    return next((sid for sid, group in groups.items() if group == "food"), None)
+
+
+def probe_layout(device, channel):
+    return next((item for item in device["layout"] if item["id"] == channel), {})
+
+
+def probe_label(device, channel):
+    return probe_layout(device, channel).get("name") or device.get("missing_probe_names", {}).get(channel) or f"Probe {channel}"
+
+
+def probe_reading(device, channel, raw):
+    """Project the chosen physical point without substituting a sibling's value or epoch."""
+    raw = raw or {}
+    layout = probe_layout(device, channel)
+    groups = sensor_groups(layout)
+    selected = device["channels"][channel].get("food_sensor", first_food(groups))
+    if not layout:
+        return {"food_sensor": selected, "temperature": None, "epoch": None, "ambient": None, "ambient_epoch": None, "sensor_readings": {}}
+    if "sensor_readings" not in raw and "temperature_sensors" not in layout:
+        if selected == "temperature":
+            return {**raw, "food_sensor": selected}
+        return {**raw, "food_sensor": selected, "temperature": None, "epoch": None}
+    points = {}
+    for sid in groups:
+        if "sensor_readings" in raw:
+            point = (raw["sensor_readings"] or {}).get(sid) or {}
+            value, epoch = point.get("value"), point.get("epoch")
+        elif sid == "temperature":
+            value, epoch = raw.get("temperature"), raw.get("epoch")
+        elif sid == "ambient":
+            value, epoch = raw.get("ambient"), raw.get("ambient_epoch")
+        else:
+            value = epoch = None  # A flat value cannot identify a numbered food point.
+        points[sid] = {"value": number(value), "epoch": number(epoch)}
+    food = points.get(selected, {}) if groups.get(selected) == "food" else {}
+    ambient = points.get("ambient", {})
+    return {
+        **raw,
+        "food_sensor": selected,
+        "sensor_readings": points,
+        "temperature": food.get("value"),
+        "epoch": food.get("epoch"),
+        "ambient": ambient.get("value"),
+        "ambient_epoch": ambient.get("epoch"),
+    }
+
+
+def sampled_temperature(sample, channel, selected):
+    point = sample["channels"].get(channel, {})
+    if "sensor_readings" not in point:
+        return point.get("temperature") if point.get("food_sensor", "temperature") == selected else None
+    sensor = point["sensor_readings"].get(selected, {})
+    return sensor.get("value") if fresh({"temperature": sensor.get("value"), "epoch": sensor.get("epoch")}, sample["at"]) else None
+
+
+def in_early_window(temperature, target, delta):
+    # Compare against a decimal Celsius threshold, e.g. 57.1 - 0.3 is 56.8.
+    return round(target - delta, 6) <= temperature < target
+
+
 def food_or_phase(device, channel, name):
-    layout_name = next(c["name"] for c in device["layout"] if c["id"] == channel)
+    layout_name = probe_label(device, channel)
     generic = {layout_name.casefold(), f"sonda {channel}", f"probe {channel}"}
     if device["model"] == "iht2pb":
         position = int(channel) - 1
@@ -65,6 +144,9 @@ class Engine:
         self.stall_tracking = {}
         self.options = {}
         self.data.setdefault("outbox", {})
+        for preset in self.data.get("presets", []):
+            if preset.get("builtin") is True and preset["id"] == "food-steak":
+                preset.update(BUILTIN_STEAK_SETTINGS)
         for event in self.data["outbox"].values():
             for output in event["outputs"].values():
                 if output["state"] == "sending":
@@ -75,13 +157,13 @@ class Engine:
         if "presets" in self.data:
             return self.data["presets"]
         rows = [
-            {"id": f"food-{slug}", "name": name, "target": target, "profile": "food", "builtin": True}
-            for slug, name, target in (
-                ("brisket", "Beef Brisket", 93),
-                ("chicken", "Chicken", 74),
-                ("steak", "Medium Steak", 57),
-                ("ribs", "Pork Ribs", 90),
-                ("salmon", "Salmon", 52),
+            {"id": f"food-{slug}", "name": name, **settings, "profile": "food", "builtin": True}
+            for slug, name, settings in (
+                ("brisket", "Beef Brisket", {"target": 93}),
+                ("chicken", "Chicken", {"target": 74}),
+                ("steak", "Medium Steak", BUILTIN_STEAK_SETTINGS),
+                ("ribs", "Pork Ribs", {"target": 90}),
+                ("salmon", "Salmon", {"target": 52}),
             )
         ]
         for profile, name in (
@@ -161,16 +243,41 @@ class Engine:
         for descriptor in descriptors:
             key = descriptor["id"]
             device = self.data["devices"].setdefault(key, {"channels": {}, "session": None})
+            previous = device.get("layout", [])
+            present = {item["id"] for item in descriptor["layout"]}
+            missing = {cid: label for cid, label in device.get("missing_probe_names", {}).items() if cid not in present}
+            alias = device.get("alias")
+            for item in previous:
+                cid = item["id"]
+                if cid not in present:
+                    missing[cid] = item["name"]
+                    self.pending.pop((key, cid), None)
+                    self.pending.pop((key, cid, "band"), None)
+                    self.pending.pop((key, cid, "chamber_band"), None)
+                    self.stall_tracking.pop((key, cid), None)
+                    self.cancel_deliveries(key, cid)
             device.update(deepcopy(descriptor))
-            if "alias" not in device:
+            if missing:
+                device["missing_probe_names"] = missing
+            else:
+                device.pop("missing_probe_names", None)
+            if alias is not None:
+                device["alias"] = alias
+            elif "alias" not in device:
                 handhelds = sum(d.get("model") == "iht2pb" for d in self.data["devices"].values())
-                device["alias"] = "Station BBQ" if device["model"] == "int14_bw" else f"Termometro portatile {handhelds}"
+                device["alias"] = {"int14_bw": "Station BBQ", "iht2pb": f"Termometro portatile {handhelds}"}.get(
+                    device["model"], device["name"]
+                )
             for channel in descriptor["layout"]:
                 device["channels"].setdefault(
                     channel["id"],
                     channel_defaults(channel["name"]),
                 )
                 config = device["channels"][channel["id"]]
+                if "temperature_sensors" in channel and (default := first_food(sensor_groups(channel))):
+                    config.setdefault("food_sensor", default)
+            for config in device["channels"].values():
+                config.setdefault("early_delta_c", 0)
                 config.setdefault("rest_auto", True)
                 config.setdefault("rest_minutes", None)
                 config.setdefault("stall", {"enabled": None, "minutes": 45, "rate": 1, "min_temp": 40})
@@ -210,26 +317,68 @@ class Engine:
     def configure(self, key, channel, patch, now, cook_name="", hours=DEFAULT_HOURS, new_dish=False):
         device = self.data["devices"][key]
         config = device["channels"][channel]
+        layout = probe_layout(device, channel)
+        if not layout:
+            raise ValueError("This probe is not currently available")
+        groups = sensor_groups(layout)
         hours = duration_hours(hours)
         if not isinstance(patch, dict) or not isinstance(cook_name, str) or len(cook_name.strip()) > 100:
             raise ValueError("Invalid cook settings or name")
         if new_dish:
             if config.get("started") is not None or config["armed"]:
                 raise ValueError("Probe already assigned to an active dish")
-            label = next(item["name"] for item in device["layout"] if item["id"] == channel)
-            config = channel_defaults(label, config["generation"] + 1)
-        if set(patch) - {"name", "target", "armed", "rest_auto", "rest_minutes", "stall", "band"}:
+            config = channel_defaults(layout["name"], config["generation"] + 1)
+            if "temperature_sensors" in layout and (default := first_food(groups)):
+                config["food_sensor"] = default
+        if set(patch) - {
+            "name",
+            "target",
+            "armed",
+            "rest_auto",
+            "rest_minutes",
+            "stall",
+            "band",
+            "early_delta_c",
+            "food_sensor",
+            "chamber_band",
+        }:
             raise ValueError("Unknown channel setting")
         updated = dict(patch)
+        if "food_sensor" in patch and (not isinstance(patch["food_sensor"], str) or groups.get(patch["food_sensor"]) != "food"):
+            raise ValueError("Select an available food sensor on this probe")
+        if "food_sensor" in updated and "food_sensor" not in config and updated["food_sensor"] == first_food(groups):
+            del updated["food_sensor"]  # An explicit legacy default must not re-arm an existing dish.
+        has_food = groups.get(updated.get("food_sensor", config.get("food_sensor", first_food(groups)))) == "food"
+        if "early_delta_c" in patch:
+            delta = patch["early_delta_c"]
+            if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not 0 <= delta <= 40:
+                raise ValueError("Early alert must be a number from 0 to 40 C below the target")
+            updated["early_delta_c"] = round(delta, 6)
         if "band" in patch and patch["band"] is not None:
             updated["band"] = self.validate_band(patch["band"])
-            if updated["band"]["source"] == "ambient" and device["model"] != "int14_bw":
+            legacy_station = "temperature_sensors" not in layout and device["model"] == "int14_bw"
+            if updated["band"]["source"] == "ambient" and "ambient" not in groups and not legacy_station:
                 raise ValueError("Select the dedicated probe as chamber sensor")
+            if updated["band"]["source"] == "temperature" and not has_food:
+                raise ValueError("Select an available dedicated probe sensor")
+        if "chamber_band" in patch and patch["chamber_band"] is not None:
+            rule = self.validate_chamber_band(patch["chamber_band"])
+            if "ambient" not in groups or not has_food:
+                raise ValueError("A chamber range needs a separate ambient sensor on this food probe")
+            updated["chamber_band"] = rule
+        if updated.get("band", config.get("band")) and updated.get("chamber_band", config.get("chamber_band")) is not None:
+            raise ValueError("A separate chamber range is available only for a food dish")
         if "target" in patch:
             value = number(patch["target"])
             if value is None or not 0 <= value <= 350:
                 raise ValueError("Target must be between 0 and 350 C")
             updated["target"] = value
+        if (new_dish or updated.get("armed")) and not updated.get("band", config.get("band")) and not has_food:
+            raise ValueError("Select an available food sensor on this probe")
+        if updated.get("band", config.get("band")):
+            if updated.get("early_delta_c"):
+                raise ValueError("Early alerts apply only to food targets")
+            updated["early_delta_c"] = 0
         if "name" in patch:
             if not isinstance(patch["name"], str) or not patch["name"].strip() or len(patch["name"]) > 100:
                 raise ValueError("Enter a name of 1 to 100 characters")
@@ -269,6 +418,7 @@ class Engine:
         if (new_dish or updated.get("armed")) and not device["session"]:
             self.start(key, now, cook_name, hours)
         changed = {k for k, v in updated.items() if config.get(k) != v}
+        old_chamber = config.get("chamber_band") or {}
         config.update(updated)
         if (new_dish or updated.get("armed")) and config.get("started") is None:
             config.update(started=now, expires=now + hours * 3600)
@@ -277,14 +427,35 @@ class Engine:
             summary = self.data["index"][device["session"]]
             summary["expires"] = max(summary.get("expires", 0), config["expires"])
             self.histories[summary["id"]]["summary"] = deepcopy(summary)
-        if changed & {"target", "armed", "band"}:
+        if changed & {"target", "armed", "band", "food_sensor"}:
             config.update(generation=config["generation"] + 1, alerted=None, snooze=None, rest=None)
             self.pending.pop((key, channel), None)
-            self.cancel_deliveries(key, channel)
-        if changed & {"target", "armed", "stall", "band"}:
+            self.cancel_deliveries(key, channel, keep_chamber=True)
+        if changed & {"target", "early_delta_c", "armed", "band", "food_sensor"}:
+            # Editing only the delta must not re-arm target/rest. Re-arming the same dish
+            # must not repeat a prealert already sent for its unchanged target and delta.
+            if changed & {"target", "band", "food_sensor"} or ("early_delta_c" in changed and config.get("early_state") != "past_target"):
+                config.pop("early_state", None)
+            config.pop("early_notice_id", None)
+            if config.get("early_delta_c"):
+                config["early_since"] = now
+            else:
+                config.pop("early_since", None)
+            if "early_delta_c" in changed:
+                self.cancel_deliveries(key, channel, "early")
+        if changed & {"target", "armed", "stall", "band", "food_sensor"}:
             self.stall_tracking.pop((key, channel), None)
             config.pop("band_state", None)
             self.pending.pop((key, channel, "band"), None)
+        # Reopening the same operational limits in target/tolerance mode is not a new alarm.
+        chamber_changed = "chamber_band" in changed and any(
+            old_chamber.get(field) != (config.get("chamber_band") or {}).get(field)
+            for field in ("high", "low", "delay", "margin", "source")
+        )
+        if changed & {"armed", "band"} or chamber_changed:
+            config.pop("chamber_state", None)
+            self.pending.pop((key, channel, "chamber_band"), None)
+            self.cancel_chamber(key, channel)
         if "stall" in changed:
             config["stall_alerted"] = None
             self.cancel_deliveries(key, channel, "stall")
@@ -296,8 +467,11 @@ class Engine:
             touched = summary.setdefault("configured_channels", [])
             if channel not in touched:
                 touched.append(channel)
-            if "name" in updated:
-                next(c for c in summary["layout"] if c["id"] == channel)["name"] = config["name"]
+            archive_probe = next((p for p in summary["layout"] if p["id"] == channel), None)
+            if archive_probe is None:
+                summary["layout"].append({**deepcopy(layout), "name": config["name"]})
+            elif "name" in updated:
+                archive_probe["name"] = config["name"]
             self.histories[device["session"]]["summary"] = deepcopy(summary)
 
     @staticmethod
@@ -311,6 +485,35 @@ class Engine:
         if delay is None or not 0 <= delay <= 60 or margin is None or not 0 < margin <= 10 or (lo is not None and 2 * margin >= hi - lo):
             raise ValueError("Invalid delay or hysteresis")
         return dict(low=lo, high=hi, delay=delay, margin=margin, source=rule["source"])
+
+    @classmethod
+    def validate_chamber_band(cls, rule):
+        if (
+            not isinstance(rule, dict)
+            or rule.get("source") != "ambient"
+            or any(isinstance(rule.get(k), bool) for k in ("low", "high", "delay", "margin"))
+        ):
+            raise ValueError("Select an explicit ambient chamber range")
+        band = cls.validate_band(rule)
+        if "mode" not in rule:
+            if "target" in rule or "tolerance" in rule:
+                raise ValueError("Chamber target and tolerance require target mode")
+            return band
+        if rule["mode"] != "target" or not all(
+            type(rule.get(k)) in (int, float) and number(rule[k]) is not None for k in ("target", "tolerance")
+        ):
+            raise ValueError("Invalid chamber target or tolerance")
+        target, tolerance = rule["target"], rule["tolerance"]
+        if (
+            tolerance <= 0
+            or band["low"] is None
+            or not all(
+                math.isclose(actual, expected, rel_tol=0, abs_tol=1.000001e-6)
+                for actual, expected in ((band["low"], target - tolerance), (band["high"], target + tolerance))
+            )
+        ):
+            raise ValueError("Chamber limits must match target plus/minus a positive tolerance")
+        return {**band, "mode": "target", "target": target, "tolerance": tolerance}
 
     def close_dish(self, key, channel, now, reason="finished", close_last=True):
         device = self.data["devices"][key]
@@ -327,7 +530,10 @@ class Engine:
             "ended": now,
             "outcome": reason,
             "target": c["target"],
+            "early_delta_c": c.get("early_delta_c", 0),
             "band": deepcopy(c.get("band")),
+            "food_sensor": c.get("food_sensor", first_food(sensor_groups(probe_layout(device, channel)))),
+            "chamber_band": deepcopy(c.get("chamber_band")),
         }
         row.setdefault("dishes", []).append(dish)
         self.event(key, now, "dish_" + reason, **dish)
@@ -339,10 +545,13 @@ class Engine:
     def reset_channel(self, key, channel):
         d = self.data["devices"][key]
         c = d["channels"][channel]
-        label = next(item["name"] for item in d["layout"] if item["id"] == channel)
+        label = probe_label(d, channel)
         d["channels"][channel] = channel_defaults(label, c["generation"] + 1)
+        layout = probe_layout(d, channel)
+        if "temperature_sensors" in layout and (default := first_food(sensor_groups(layout))):
+            d["channels"][channel]["food_sensor"] = default
         self.stall_tracking.pop((key, channel), None)
-        for token in ((key, channel), (key, channel, "band")):
+        for token in ((key, channel), (key, channel, "band"), (key, channel, "chamber_band")):
             self.pending.pop(token, None)
         self.cancel_deliveries(key, channel)
 
@@ -419,25 +628,27 @@ class Engine:
         return changed
 
     def check_band(self, token, config, reading, measured, now):
-        rule = config["band"]
+        chamber = token[-1] == "chamber_band"
+        rule = config[token[-1]]
+        state = "chamber_state" if chamber else "band_state"
         stamp = reading.get("ambient_epoch", reading.get("epoch")) if rule["source"] == "ambient" else reading.get("epoch")
         if not fresh({"temperature": measured, "epoch": stamp}, now):
             self.pending.pop(token, None)
             return None, False
         high, low, margin = rule["high"], rule["low"], rule["margin"]
         side = "high" if measured > high else "low" if low is not None and measured < low else None
-        if side and side != config.get("band_state"):
+        if side and side != config.get(state):
             previous, since, last = self.pending.get(token, (None, now, now))
             if previous != side or now - last > FRESH_SECONDS:
                 since = now
             self.pending[token] = (side, since, now)
             if now - since >= rule["delay"] * 60:
-                config["band_state"] = side
-                return "band_" + side, True
+                config[state] = side
+                return ("chamber_" if chamber else "band_") + side, True
         else:
             self.pending.pop(token, None)
-            if config.get("band_state") and measured <= high - margin and (low is None or measured >= low + margin):
-                config.pop("band_state")
+            if config.get(state) and measured <= high - margin and (low is None or measured >= low + margin):
+                config.pop(state)
                 return None, True
         return None, False
 
@@ -461,7 +672,15 @@ class Engine:
                 sample = self.sample(device, current, now)
 
                 def has_data(point):
-                    return any(c.get("temperature") is not None or c.get("ambient") is not None for c in point["channels"].values())
+                    return any(
+                        c.get("temperature") is not None
+                        or c.get("ambient") is not None
+                        or any(
+                            fresh({"temperature": sensor["value"], "epoch": sensor["epoch"]}, point["at"])
+                            for sensor in c.get("sensor_readings", {}).values()
+                        )
+                        for c in point["channels"].values()
+                    )
 
                 if not history["samples"] or has_data(sample) or has_data(history["samples"][-1]):
                     history["samples"].append(sample)
@@ -469,15 +688,9 @@ class Engine:
                     history["summary"] = deepcopy(self.data["index"][sid])
                     changed = True
             for channel, config in device["channels"].items():
-                row = current.get(channel, {})
-                ready = bool(
-                    sid
-                    and config["armed"]
-                    and not config.get("band")
-                    and config["target"] > 0
-                    and fresh(row, now)
-                    and row["temperature"] >= config["target"]
-                )
+                row = probe_reading(device, channel, current.get(channel, {}))
+                food_reading = sid and config["armed"] and not config.get("band") and config["target"] > 0 and fresh(row, now)
+                ready = food_reading and row["temperature"] >= config["target"]
                 pending_key = (key, channel)
                 kind = None
                 band = config.get("band")
@@ -498,7 +711,25 @@ class Engine:
                         if config.get("rest_auto") and minutes > 0:
                             config["rest"] = now + minutes * 60
                             config["rest_source"] = "auto"
+                delta = config.get("early_delta_c", 0)
+                if food_reading and delta and row["epoch"] >= config.get("early_since", config.get("started", 0)):
+                    if ready or config["alerted"] == config["generation"]:
+                        if config.get("early_state") != "past_target":
+                            config["early_state"] = "past_target"
+                            self.cancel_deliveries(key, channel, "early")
+                            changed = True
+                    elif not config.get("early_state") and in_early_window(measured, config["target"], delta):
+                        config["early_state"] = "sent"
+                        kind = "early"
                 kinds = [kind] if kind else []
+                if sid and config["armed"] and not band and config.get("chamber_band"):
+                    chamber, transition = self.check_band((key, channel, "chamber_band"), config, row, row.get("ambient"), now)
+                    old_chamber = self.data["outbox"].get(config.get("chamber_notice_id"))
+                    if transition or (old_chamber and not self.chamber_deliverable(old_chamber, readings, now)):
+                        self.cancel_chamber(key, channel)
+                        changed = True
+                    if chamber:
+                        kinds.append(chamber)
                 for reminder in ("snooze", "rest"):
                     deadline = config[reminder]
                     if deadline is not None and now - deadline > 300:
@@ -520,6 +751,18 @@ class Engine:
                         "generation": config["generation"],
                         "kind": kind,
                     }
+                    if kind == "early":
+                        notice["early_delta_c"] = delta
+                    if kind in CHAMBER_KINDS:
+                        rule = config["chamber_band"]
+                        notice.update(
+                            temperature=row["ambient"],
+                            target=rule["high" if kind == "chamber_high" else "low"],
+                            chamber_band=deepcopy(rule),
+                            sensor="ambient",
+                        )
+                    elif not band:
+                        notice["food_sensor"] = row["food_sensor"]
                     notices.append(notice)
                     self.event(key, now, "alert", notice=deepcopy(notice), channel=channel)
                     changed = True
@@ -539,9 +782,11 @@ class Engine:
                     "battery": row.get("battery"),
                     "target": config["target"],
                     "armed": config["armed"],
+                    "food_sensor": row["food_sensor"],
+                    **({"sensor_readings": row["sensor_readings"]} if "sensor_readings" in row else {}),
                 }
                 for channel, config in device["channels"].items()
-                if (row := readings.get(channel, {})) is not None
+                if (row := probe_reading(device, channel, readings.get(channel, {})))
             },
         }
 
@@ -552,7 +797,7 @@ class Engine:
             if not history:
                 continue
             for channel, config in device["channels"].items():
-                row = readings.get(key, {}).get(channel, {})
+                row = probe_reading(device, channel, readings.get(key, {}).get(channel, {}))
                 if not config["armed"] or not fresh(row, now):
                     self.stall_tracking.pop((key, channel), None)
                     continue
@@ -608,12 +853,22 @@ class Engine:
                     self.event(key, now, "alert", channel=channel, notice=deepcopy(notice))
         return notices
 
-    def cancel_deliveries(self, key, channel, kind=None):
+    def cancel_chamber(self, key, channel):
+        config = self.data["devices"][key]["channels"][channel]
+        config.pop("chamber_notice_id", None)
+        for kind in CHAMBER_KINDS:
+            self.cancel_deliveries(key, channel, kind)
+
+    def cancel_deliveries(self, key, channel, kind=None, *, keep_chamber=False):
         for event in self.data["outbox"].values():
+            if keep_chamber and event["kind"] in CHAMBER_KINDS:
+                continue
             if event["device_id"] == key and event["channel"] == channel and (kind is None or event["kind"] == kind):
                 for output in event["outputs"].values():
                     if output["state"] in {"queued", "error"}:
                         output["state"] = "cancelled"
+                    elif output["state"] == "sending":
+                        output["retryable"] = False  # Cannot recall a call in flight, but never repeat it.
 
     def notice_subject(self, key, channel):
         device = self.data["devices"][key]
@@ -629,8 +884,16 @@ class Engine:
         identifier = uuid4().hex
         self.data["outbox"][identifier] = {**deepcopy(notice), "id": identifier, "created": now, "outputs": outputs}
         if notice["kind"] != "test":
-            self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]["last_notice"] = identifier
-        protected = {c.get("last_notice") for d in self.data["devices"].values() for c in d["channels"].values()}
+            config = self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]
+            config["chamber_notice_id" if notice["kind"] in CHAMBER_KINDS else "last_notice"] = identifier
+            if notice["kind"] == "early":
+                config["early_notice_id"] = identifier
+        protected = {
+            c.get(field)
+            for d in self.data["devices"].values()
+            for c in d["channels"].values()
+            for field in ("last_notice", "chamber_notice_id")
+        }
         removable = [
             key
             for key, event in self.data["outbox"].items()
@@ -641,6 +904,45 @@ class Engine:
             del self.data["outbox"][key]
         return identifier
 
+    def early_notice_current(self, event):
+        device = self.data["devices"].get(event["device_id"], {})
+        config = device.get("channels", {}).get(event["channel"], {})
+        return (
+            device.get("session") == event["session"]
+            and config.get("armed")
+            and config.get("generation") == event["generation"]
+            and config.get("early_state") == "sent"
+            and config.get("early_notice_id") == event["id"]
+        )
+
+    def early_deliverable(self, event, readings, now):
+        if not self.early_notice_current(event):
+            return False
+        key, channel = event["device_id"], event["channel"]
+        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}))
+        return fresh(row, now) and in_early_window(row["temperature"], event["target"], event["early_delta_c"])
+
+    def chamber_notice_current(self, event):
+        device = self.data["devices"].get(event["device_id"], {})
+        config = device.get("channels", {}).get(event["channel"], {})
+        return bool(
+            device.get("session") == event["session"]
+            and config.get("armed")
+            and config.get("chamber_band")
+            and config.get("chamber_notice_id") == event["id"]
+            and event["kind"] == "chamber_" + str(config.get("chamber_state"))
+        )
+
+    def chamber_deliverable(self, event, readings, now):
+        if not self.chamber_notice_current(event):
+            return False
+        key, channel = event["device_id"], event["channel"]
+        row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}))
+        value = row.get("ambient")
+        return fresh({"temperature": value, "epoch": row.get("ambient_epoch", row.get("epoch"))}, now) and (
+            value > event["target"] if event["kind"] == "chamber_high" else value < event["target"]
+        )
+
     def retry(self, identifier, output_id=None):
         event = self.data["outbox"].get(identifier)
         if not event:
@@ -649,7 +951,8 @@ class Engine:
         config = device["channels"][event["channel"]]
         if event["kind"] != "test" and (
             device["session"] != event["session"]
-            or config["generation"] != event["generation"]
+            or (not self.chamber_notice_current(event) if event["kind"] in CHAMBER_KINDS else config["generation"] != event["generation"])
+            or (event["kind"] == "early" and not self.early_notice_current(event))
             or (not config["armed"] and event["kind"] not in {"rest", "expiry"})
         ):
             raise ValueError("That notification belongs to an older cook")
@@ -673,7 +976,8 @@ class Engine:
         for key, device in self.data["devices"].items():
             row = deepcopy(device)
             for channel, config in row["channels"].items():
-                reading = readings.get(key, {}).get(channel, {})
+                config.setdefault("early_delta_c", 0)  # Legacy probes may not have been rediscovered yet.
+                reading = probe_reading(device, channel, readings.get(key, {}).get(channel, {}))
                 config.update(reading)
                 config["fresh"] = fresh(reading, now)
                 band = config.get("band")
@@ -705,6 +1009,11 @@ class Engine:
                     for name, value in notice.get("outputs", {}).items()
                 ]
                 config["notice_id"] = notice.get("id")
+                chamber_notice = self.data["outbox"].get(config.get("chamber_notice_id"), {})
+                config["chamber_delivery"] = [
+                    {"id": name, **{field: value.get(field) for field in ("state", "label", "attempts", "error")}}
+                    for name, value in chamber_notice.get("outputs", {}).items()
+                ]
                 tracking = self.stall_tracking.get((row["id"], channel))
                 config["stall_progress"] = {"elapsed": max(0, now - tracking["since"]) if tracking else 0, "tracking": bool(tracking)}
                 rule = config["stall"]
@@ -727,19 +1036,31 @@ class Engine:
                 valid = (
                     len(window) >= 22
                     and now - window[0]["at"] >= 660
-                    and all(sample["channels"].get(channel, {}).get("temperature") is not None for sample in window)
+                    and all(sampled_temperature(sample, channel, reading["food_sensor"]) is not None for sample in window)
                 )
                 config["rate"] = (
-                    ((reading["temperature"] - window[0]["channels"][channel]["temperature"]) * 3600 / (now - window[0]["at"]))
+                    (
+                        (reading["temperature"] - sampled_temperature(window[0], channel, reading["food_sensor"]))
+                        * 3600
+                        / (now - window[0]["at"])
+                    )
                     if valid and fresh(reading, now)
                     else None
                 )
             row["cook"] = deepcopy(self.data["index"].get(row["session"]))
             recorded = self.histories.get(row["session"], {}).get("samples", [])
             row["recent"] = deepcopy((recorded or self.live_history.get(key, []))[-120:])
+            for sample in row["recent"]:
+                for channel, point in sample["channels"].items():
+                    if channel in row["channels"] and (selected := row["channels"][channel]["food_sensor"]) != point.get(
+                        "food_sensor", "temperature"
+                    ):
+                        point["temperature"] = sampled_temperature(sample, channel, selected)
+                        point["food_sensor"] = selected
             result.append(row)
         return {
-            "version": "1.3.0",
+            "version": "1.4.0",
+            "capabilities": {"ha_early_alert": True, "ha_early_alert_custom": True, "grouped_probe_sensors": True},
             "now": now,
             "initial_device": self.data.get("initial_device"),
             "devices": result,
@@ -764,14 +1085,14 @@ class Engine:
 
 def announcement(notice, device, italian, unit="C"):
     """Food names belong in speech; model codes and entity IDs do not."""
-    default = next(c["name"] for c in device["layout"] if c["id"] == notice["channel"])
+    default = probe_label(device, notice["channel"])
     # Older queued notices predate subject snapshots; keep their original channel name.
     name = notice.get("subject", food_or_phase(device, notice["channel"], notice["name"]))
     if not name:
         channel = (
             (
                 f"Sonda {notice['channel']}"
-                if device["model"] == "int14_bw"
+                if device["model"] != "iht2pb"
                 else ["Punta integrata", "Sonda esterna 1", "Sonda esterna 2"][int(notice["channel"]) - 1]
             )
             if italian
@@ -785,6 +1106,14 @@ def announcement(notice, device, italian, unit="C"):
         temperature = temperature * 9 / 5 + 32
     value = f"{temperature:.1f}".rstrip("0").rstrip(".") if temperature is not None else ""
     degrees = ("gradi Fahrenheit" if italian else "degrees Fahrenheit") if unit == "F" else ("gradi" if italian else "degrees")
+    if notice["kind"] == "early":
+        target = notice["target"] * 9 / 5 + 32 if unit == "F" else notice["target"]
+        goal = f"{target:.1f}".rstrip("0").rstrip(".")
+        return (
+            f"{name}: preavviso, {value} {degrees}. Obiettivo: {goal} {degrees}."
+            if italian
+            else f"{name}: early alert, {value} {degrees}. Target: {goal} {degrees}."
+        )
     if notice["kind"] == "battery":
         return f"{name}: batteria bassa." if italian else f"{name}: low battery."
     if notice["kind"] == "expiry":
@@ -792,6 +1121,12 @@ def announcement(notice, device, italian, unit="C"):
             f"{name}: la registrazione sta per scadere. Puoi prolungarla da Cook Control."
             if italian
             else f"{name}: recording expires soon. You can extend it in Cook Control."
+        )
+    if notice["kind"] in CHAMBER_KINDS:
+        high = notice["kind"] == "chamber_high"
+        direction = ("sopra il massimo" if high else "sotto il minimo") if italian else ("above maximum" if high else "below minimum")
+        return (
+            f"{name}: camera di cottura {direction}, {value} {degrees}." if italian else f"{name}: chamber {direction}, {value} {degrees}."
         )
     if notice["kind"] in {"band_high", "band_low"}:
         high = notice["kind"] == "band_high"

@@ -1,5 +1,37 @@
 # Changelog
 
+## Cook Control 1.4.0 - food and chamber monitoring, adjustable early alerts
+
+- On a probe with both sensors, monitor **the food and the cooking chamber at
+  the same time**. Keep the final food temperature and its early alert; set a
+  chamber range independently, either as minimum/maximum or as a target with an
+  explicit tolerance. For example, 110 °C ±5 °C means 105–115 °C at the
+  exposed probe head. These are HA alerts, not a command to a heating element.
+- Readings are grouped by **physical probe**, then by food and chamber. An
+  INT-14-BW station has four probes, not eight probes; an INT-14S-BW probe can
+  expose four distinct food readings plus chamber. Choose the food point to
+  monitor rather than silently averaging it. Only mapped, registered sensors are
+  offered. The external wired probes of an IHT-2PB are not ambient sensors.
+
+- When starting or editing a dish, enter the **temperature at which Home Assistant
+  should notify you**, or use the slider. Both follow the displayed unit (°C or
+  °F). The review screen shows the alert temperature and how far it is below
+  the target. The early alert fires once; the final target alert is separate.
+- The built-in Medium Steak preset now targets **54 °C** and suggests an alert at
+  **49 °C**. To get more notice, enter **48 °C**. This changes neither existing
+  cooks nor personal presets, including copies with the same name.
+- The INT-14-BW's physical prealarm is a separate choice. **Do not change**
+  does not send a command or disable an existing alarm. When the control is
+  available, use the same lead for both only for an exact hardware-supported
+  offset: 10, 20, 30 or 40 °C (18, 36, 54 or 72 °F), or turn both off.
+  Custom HA offsets are never rounded and written to the base.
+- Food presets and smoking/chamber profiles are grouped separately in the
+  library and cooking wizard, in English and Italian. Probe illustrations and
+  number badges are easier to read for both active and unassigned probes.
+- [Download the standalone Cook Control ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip).
+  This update includes a Cook Control backend change; restart HA Core after
+  installing. No INT driver update is required.
+
 ## Cook Control 1.3.0 - standalone dashboard and cooking backend
 
 - **Presets in Italian and English:** the Italian food list shows Brisket, Pollo,

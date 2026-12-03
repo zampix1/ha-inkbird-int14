@@ -21,7 +21,8 @@ try {
     await page.evaluate(async()=>{
       await import('/inkbird-cook-panel.js');
       const started=Date.UTC(2026,11,3,12)/1000,ended=started+3630;
-      const dish={name:'Brisket',cook_name:'Cena',channel:'1',target:75,outcome:'finished',started,ended};
+      const dish={name:'Brisket',cook_name:'Cena',channel:'1',target:75,food_sensor:'food_2',
+        chamber_band:{source:'ambient',low:80,high:100},outcome:'finished',started,ended};
       const closed={id:'a'.repeat(32),device_id:'station',device_name:'Station',name:'Serata',started,ended,
         sample_count:2,outcome:'finished',layout:[{id:'1',name:'Brisket'}],dishes:[dish]};
       const open={...closed,id:'b'.repeat(32),name:'Evento aperto',ended:null,outcome:undefined,dishes:[{...dish,name:'Costine'}]};
@@ -31,7 +32,9 @@ try {
         window.commands.push(action);
         if(action==='history_rename'){closed.name=p.name;return {...closed};}
         if(action!=='history')throw Error('unexpected command');
-        return {summary:{...closed},samples:[30,35].map((temperature,i)=>({at:started+i*30,channels:{1:{temperature}}})),
+        return {summary:{...closed},samples:[30,35].map((temperature,i)=>({at:started+i*30,channels:{1:{temperature,
+          food_sensor:'food_2',sensor_readings:Object.fromEntries([['food_1',20+i],['food_2',temperature],
+            ['ambient',110+i]].map(([k,value])=>[k,{value,epoch:started+i*30}]))}}})),
           total_samples:2,total_events:0,events:[],next_offset:null};
       };
       card.setConfig({history:true});document.body.appendChild(card);
@@ -51,6 +54,21 @@ try {
     await page.locator('[data-history]').click();
     await page.locator('[data-export=json]').waitFor();
     assert.equal(await page.locator('canvas').evaluate(el=>el.clientWidth>0),true);
+    assert.equal(await page.locator('[data-history-group="food"] span').count(),2);
+    assert.equal(await page.locator('[data-history-group="chamber"] span').count(),1);
+    assert.match(await page.locator('[data-history-group="food"]').innerText(),/Cuore 1: 21\.0.*Cuore 2: 35\.0/s);
+    assert.match(await page.locator('[data-history-group="chamber"]').innerText(),/camera\): 111\.0/);
+    // Verify that each legend colour actually occurs on the canvas, not just in the markup.
+    assert.ok(await page.locator('canvas').evaluate(canvas=>{
+      const c=canvas.getContext('2d'),pixels=c.getImageData(0,0,canvas.width,canvas.height).data;
+      const probe=document.createElement('canvas').getContext('2d');
+      return [...canvas.getRootNode().querySelectorAll('[data-history-group] span')].every(el=>{
+        probe.fillStyle=el.style.getPropertyValue('--line');probe.fillRect(0,0,1,1);
+        const [r,g,b]=probe.getImageData(0,0,1,1).data;
+        for(let i=0;i<pixels.length;i+=4)if(pixels[i+3]>180&&Math.abs(pixels[i]-r)<4&&Math.abs(pixels[i+1]-g)<4&&Math.abs(pixels[i+2]-b)<4)return true;
+        return false;
+      });
+    }));
     page.once('dialog',dialog=>dialog.accept('Cena domenica'));
     await page.locator('[data-history-rename]').click();
     await page.getByRole('heading',{name:'Cena domenica'}).waitFor();
@@ -68,6 +86,7 @@ try {
     assert.equal(new URL(page.url()).pathname,'/dashboard/cook');
     const {seed,commands}=await page.evaluate(()=>({seed:Object.values(sessionStorage).map(v=>JSON.parse(v)).find(v=>v.name==='Costine'),commands:window.commands}));
     assert.equal(seed.cook_name,'Cena');assert.equal(seed.target,75);assert.equal(seed.channel,'1');
+    assert.equal(seed.armed,false);assert.equal(seed.food_sensor,'food_2');assert.equal(seed.chamber_band.high,100);
     assert.deepEqual(commands,['history','history_rename','history']);assert.deepEqual(errors,[]);
     await context.close();console.log(width+'px: archive, filters, date, title, open-event reuse and no overflow passed');
   }

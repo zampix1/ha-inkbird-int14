@@ -1,13 +1,80 @@
 # Cook Control Validation
 
+## Cook Control 1.4.0
+
+| Evidence | What it establishes |
+| --- | --- |
+| 1.4.0 backend and bundle, offline | The early-alert suite and reproducible-bundle test passed (42 cases). They cover a separate early and final notification, Celsius/Fahrenheit offsets, stale readings, and updating the built-in steak defaults without changing personal presets. The ZIP test compares two builds, checks the file inventory and extracts into an isolated configuration. |
+| 1.4.0 dashboard, simulated HA | The cooking UI tests passed in a headless browser at 1180, 390 and 320 px. Field and slider use the absolute first-notification temperature; tests cover both units, Off, unsupported hardware offsets and explicit exact matches. Simulated hardware calls verify which commands the UI requests, not what a thermometer receives. |
+| Earlier live UI check (`1.3.0-ui.5`) | The first-notification controls were checked in a draft on a running Home Assistant. The draft was **cancelled**, not started. This checks the UI flow, not a threshold crossing, physical prealarm or notification delivery. |
+
+The public [1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip)
+was **not installed on a live Home Assistant as part of these checks**.
+The installed versions and physical observations below are historical.
+
+### Grouped probes and chamber monitoring
+
+The [driver profiles](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/model_profiles.md)
+distinguish physical probes, food measuring points and ambient channels. A
+catalogued layout is not evidence that Cook Control can discover it or that a
+thermometer accepts writes. In particular, two external IHT-2PB probes do not
+constitute a multi-point probe with an ambient channel.
+
+The combined case is **one dish on one physical probe**: the food target uses
+one food point; the independent chamber alert uses that probe's ambient sensor.
+A chamber target of 120 °C with an explicit ±5 °C tolerance and limits of
+115–125 °C describe the same interval. Neither form changes the food target
+or regulates the heat source.
+
+Two checks were run offline:
+
+- With a simulated HA entity registry, discovery matched the nine INT layouts
+  listed in the [guide](README.md#food-and-chamber-on-one-probe) and the three
+  distinct IHT-2PB channels. Four catalog-only profiles were excluded. Missing
+  or ambiguous sensor entries were not replaced with guessed readings.
+- With a simulated clock, the engine used **Food 3** for a 54 °C target even
+  when the other food points were hotter. It emitted both a food-target notice
+  and a chamber notice on the same tick: high at 126 °C in target-and-tolerance
+  mode, low at 114 °C with explicit limits. Missing, zero and inconsistent
+  target-mode tolerances were rejected. These are engine notices, not evidence
+  of delivery to a phone or thermometer.
+
+#### Read-only discovery against a live registry
+
+The local candidate classified the live HA entity registry in memory, without
+changing it. It grouped four INT-14-BW station probes, each with a food reading
+and an ambient reading, and two IHT-2PB handhelds, each with three food-only
+probes (built-in tip and two wired probes). This verifies entity grouping for
+those layouts, not fresh measurements or discovery of a live multi-point model.
+
+**INT-14-BW freshness limit:** If a point has no measurement timestamp, Cook
+Control can use the latest station BLE/LAN packet time to estimate the freshness
+of that point's reported value. When a probe connection entity is available, it
+must report connected for this estimate; without one, the connection is unverified.
+A packet can carry non-temperature data: its time is **not** a per-sensor
+measurement time or proof that food and ambient were sampled together. It does
+not override a stale or invalid per-point timestamp, supply a missing temperature,
+or substitute a reading from another point or probe.
+
+#### Fixture alerts through live notification services
+
+Two fixture-generated messages, a **48 °C food early alert** and a **116 °C
+chamber-high alert**, went through the local candidate's `delivery.plan` and
+`delivery.send` into real HA notification services. HA and the configured Alexa
+outputs accepted both messages. The TV was off and was skipped. No listener
+confirmed hearing either announcement; service acceptance alone does not establish
+audible playback.
+
+The temperatures came from the fixture, not a live threshold crossing. No
+1.4.0 installation or thermometer actuation was part of these checks.
+
 ## Cook Control 1.3.0, 2026-12-03
 
 - The Italian preset update (`1.3.0-it.1` frontend) was installed and the
   served modules checked against the tested bundle. The saved library was
-  compared before and after without restarting Core. The isolated browser
-  test covers all five English and Italian food labels and a personal preset
-  named "Medium Steak" in both the library and the draft wizard.
-
+  compared before and after without restarting Core. Isolated browser tests
+  covered all five built-in food labels in English and Italian, and a personal
+  preset sharing a built-in name, in both the library and the draft wizard.
 - The isolated manager, dashboard and browser tests exercise two dishes on one
   station and another on a handheld. Closing one does not close its siblings.
   Drafts, preset changes and history reuse do not start a cook or send a device command.
@@ -27,8 +94,8 @@
 
 ## Cook Control 1.2.1 Preview, 2026-11-05
 
-- Published as a prerelease, replacing the withdrawn 1.2.0 ZIP. Real INT-14-BW and two-IHT threshold/output validation is pending
-  while the owner is away; isolated tests are not reported as hardware passes.
+- Published as a prerelease, replacing the withdrawn 1.2.0 ZIP. End-to-end
+  INT/IHT threshold and output validation was still pending for this version.
 - All 256 Python tests, Node contracts and Ruff format/lint checks pass. Focused
   tests cover delivery errors, lock isolation, timeout/unknown results,
   restart recovery, per-output plans, zero/manual/auto rest, missing probes,
@@ -55,8 +122,8 @@
 - Illustrated probes, circular gauges and per-channel mini-graphs are retained. The custom preset editor is tested through opening, editing, cancelling, saving without target changes, and applying only to the selected device/channel. HA target/arming state is not changed by opening or saving a preset.
 - Installed on HA 2026.11.0 after backup and one authorized restart. Backend loaded successfully and discovered one INT-14-BW and two IHT-2PB devices through stable registry identities. Existing protected helper values survived unchanged.
 - Recorded three simultaneous sessions clearly named as installation checks, then finished and exported each one. No fake temperature states, armed alerts or threshold changes were used. With thermometers not supplying recent data, the records correctly contain gaps.
-- Verified the real dashboard selector, archive and CSV download. One end-to-end notification-router test called the two explicitly configured Echos and the configured LG webOS popup service. The trace finished without errors; monitored speaker/TV volumes were unchanged. This is software-path evidence, not proof of audible or visible physical delivery.
-- The user subsequently confirmed both Echo audio and the G5 popup after checking remotely. The repeated test again targeted only the two selected Echos and the TV service; thresholds and the user's current volumes remained unchanged. No fresh real-device threshold crossing has been tested with this backend yet.
+- Verified the live dashboard selector, archive and CSV download. A notification-router test completed the configured Alexa and webOS calls without changing thresholds or output volumes.
+- A repeat test separately confirmed audible speech and a visible TV popup. Neither router test demonstrated a fresh real-device threshold crossing with that backend.
 - The stable release branch retains the v0.2.10 integration/domain/driver code apart from the manifest version. The canonical strategy was tested against a pre-existing cached single-cook constructor; it does not reuse it. Installation guides explicitly migrate that strategy to prevent the old reset warning.
 
 ## Cook Control 1.1.0
@@ -94,8 +161,8 @@ Bluetooth beta is not required.
   consumers ignore their buffer for 12 minutes after a device change.
 - A controlled target on the unused room-temperature built-in tip passed the real
   30-second trigger. The notification trace finished with native Alexa and LG notify
-  calls and no errors. The owner physically confirmed Echo delivery. The TV was not
-  being watched, so physical popup delivery is **not confirmed in this test**.
+  calls and no errors. Echo audio was confirmed; physical delivery of the TV
+  popup was **not confirmed in this test**.
 - Test helpers were restored; the cooking external channel and device thresholds
   were unchanged. No HA restart or integration reload. Existing automation
   enablement and TV destination were preserved.
@@ -106,7 +173,7 @@ Bluetooth beta is not required.
   The selector is compact, the three channel names fit, and disconnected channels
   do not leave a spinning per-probe graph. The shared source-specific history remains.
 
-This is still one selected cook at a time. It does not merge the INT and IHT device
+Version 1.1.0 tested one selected cook at a time. It did not merge the INT and IHT device
 integrations or validate other INT model layouts.
 
 ## Earlier INT-14-BW Check, 2026-10-26
@@ -120,7 +187,7 @@ This page distinguishes observed behaviour from tests using controlled inputs.
 | --- | --- |
 | Four physical probes, eight live food/ambient channels | Populated during a real cook; existing entity, unique and device IDs preserved. |
 | Existing cook | Probe 1 name, HA target and station threshold preserved. No thermometer write, pairing change or HA restart. |
-| Threshold automation | On unused probe 2, lowered only its HA target below its real room-temperature reading. The real 30-second trigger ran. Echo speech and LG text were both physically confirmed by the owner. Test helpers restored. |
+| Threshold automation | Lowering only the HA target on an unused probe below its measured temperature triggered the 30-second alert. Audible speech and visible TV text were confirmed; test helpers were restored. |
 | Rest reminder and snooze | Actual five-minute timers completed and invoked the notification router. Timer traces finished without errors. No claim of separate physical confirmation for each repeated message. |
 | Dismiss | Synthetic Companion-action event cancelled both running reminder scripts. |
 | Cook change | Changing the test probe's name cancelled its pending snooze. |
@@ -128,12 +195,12 @@ This page distinguishes observed behaviour from tests using controlled inputs.
 | Settings | YAML configuration check passed; no new BBQ errors in the system log. Unrelated automation enablement preserved. |
 | Desktop and mobile | Cook and probe views checked at 1600x1200 and 390x844. Two-point probe diagram, no five-channel placeholder. |
 
-The threshold test is a controlled HA-level crossing, not proof that the food in
-probe 1 reached its target. It also does not test the station's physical buzzer.
+The threshold test is a controlled HA-level crossing, not proof that a dish
+reached its target. It also does not test the station's physical buzzer.
 The Companion events were sent to HA for testing; mobile-phone delivery was not
 configured or physically checked.
 
-## Automated Coverage
+## Earlier INT check: automated coverage
 
 The optional package tests exercise active/disabled probes, stale/future timestamps,
 missing or non-numeric temperatures, Celsius conversion, target deduplication,
@@ -145,7 +212,7 @@ thermometer selection, language regeneration, valid button-card styles and the
 model-specific diagrams. The ZIP builder uses an explicit file allowlist and reproducible
 metadata; it includes no live configuration or captured diagnostics.
 
-## Not Claimed
+## Earlier INT check: not claimed
 
 - No forced physical low-battery, disconnected-probe or fault test in this cook.
   Battery and missing-data guards were tested with fixtures.
@@ -160,7 +227,7 @@ metadata; it includes no live configuration or captured diagnostics.
 - A station packet does not independently prove every probe is healthy. Values
   and availability still depend on what the integration can decode.
 
-## Publication Boundary
+## Historical publication notes
 
 The 1.2.0 ZIP was withdrawn. Cook Control 1.2.1 is an optional preview attached
 to v0.2.12-rc.1; it can also be installed alongside stable v0.2.10 or v0.2.11.

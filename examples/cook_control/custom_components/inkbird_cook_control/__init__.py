@@ -44,6 +44,23 @@ def temperature(hass, entity_id):
 
 def discover(hass):
     """Registry identities and unique-id suffixes survive entity renaming."""
+    # Mirror only live_temperature_channels in inkbird_int14/models.py. The optional
+    # dashboard can be installed with IHT alone; don't import a thermometer driver.
+    core = ("internal",)
+    pair = ("internal", "ambient")
+    multi = ("food_1", "food_2", "food_3", "food_4", "ambient")
+    layouts = {
+        "INT-14-BW": ("int14_bw", (pair,) * 4),
+        "INT-14": ("int14_bw", (pair,) * 4),  # legacy registry model
+        "INT-14-BW-WH": ("int14_bw_wh", (pair,) * 4),
+        "ING14": ("ing14", (pair,) * 4),
+        "INT-14P-BW": ("int14p_bw", (pair,) * 4),
+        "INT-14S-BW": ("int14s_bw", (multi,) * 4),
+        "INT-12-BW": ("int12_bw", (pair, core)),
+        "INT-12I-BW": ("int12i_bw", (pair,) * 2),
+        "INT-12E-BW": ("int12e_bw", (multi,) * 2),
+        "INT-11I-B": ("int11i_b", (core,)),
+    }
     groups = {}
     registry = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -56,27 +73,48 @@ def discover(hass):
         device = devices.async_get(device_id)
         if not device:
             continue
-        iht = entities[0].platform == "inkbird_iht2pb"
-        if not iht and (device.model or "").upper().removeprefix("INKBIRD ").strip() not in {"INT-14-BW", "INT-14"}:
+        platforms = {e.platform for e in entities}
+        if len(platforms) != 1:
+            continue
+        iht = "inkbird_iht2pb" in platforms
+        native_model = (device.model or "").strip().upper().removeprefix("INKBIRD ").strip().replace("_", "-").replace(" ", "-")
+        if iht:
+            model, schema = "iht2pb", (("temperature",),) * 3
+        elif native_model in layouts:
+            model, schema = layouts[native_model]
+        else:
             continue
 
         def find(suffix, domain="sensor"):
-            matches = [e.entity_id for e in entities if e.unique_id.endswith(suffix) and e.entity_id.startswith(domain + ".")]
+            matches = [e.entity_id for e in entities if (e.unique_id or "").endswith(suffix) and e.entity_id.startswith(domain + ".")]
             return matches[0] if len(matches) == 1 else None
 
         layout = []
-        for index in range(1, 4 if iht else 5):
-            entity = find(f"_probe_{index}_temp" if iht else f"_probe_{index}_internal_temp")
-            if not entity:
+        for index, keys in enumerate(schema, 1):
+            sensors = []
+            for key in keys:
+                entity = find(f"_probe_{index}_temp" if iht else f"_probe_{index}_{key}_temp")
+                if entity:
+                    sensors.append(
+                        {
+                            "id": "temperature" if key == "internal" else key,
+                            "group": "ambient" if key == "ambient" else "food",
+                            "entity": entity,
+                        }
+                    )
+            if not sensors:
                 continue
             layout.append(
                 {
                     "id": str(index),
                     "name": ["Built-in tip", "External 1", "External 2"][index - 1] if iht else f"Probe {index}",
-                    "entity": entity,
-                    "ambient_entity": None if iht else find(f"_probe_{index}_ambient_temp"),
+                    "temperature_sensors": sensors,
+                    "entity": next((s["entity"] for s in sensors if s["group"] == "food"), None),
+                    "ambient_entity": next((s["entity"] for s in sensors if s["group"] == "ambient"), None),
                     "battery_entity": None if iht else find(f"_probe_{index}_battery"),
+                    "connected_entity": find(f"_probe_{index}_connect", "binary_sensor") if model == "int14_bw" else None,
                     "target_entity": find(f"_probe_{index}_target_high_temp"),
+                    **({"prealarm_entity": find(f"_probe_{index}_advance_command", "number")} if model == "int14_bw" else {}),
                     "control_entities": [
                         entity
                         for suffix in (
@@ -84,17 +122,22 @@ def discover(hass):
                             f"_probe_{index}_advance_command",
                             f"_probe_{index}_calibration_command",
                         )
-                        if (entity := find(suffix, "number"))
+                        if model == "int14_bw" and (entity := find(suffix, "number"))
                     ],
                 }
             )
-        if len(layout) != (3 if iht else 4):
+        if not layout:
             continue
+        if model == "int14_bw" and (len(layout) != 4 or not all(row["prealarm_entity"] for row in layout)):
+            # The native advance command writes a vector of four values. Keep
+            # the identities for display, but not as unguarded numeric controls.
+            for row in layout:
+                row["control_entities"] = [control for control in row["control_entities"] if control != row["prealarm_entity"]]
         result.append(
             {
                 "id": device_id,
-                "name": device.name_by_user or device.name or ("IHT-2PB" if iht else "INT-14-BW"),
-                "model": "iht2pb" if iht else "int14_bw",
+                "name": device.name_by_user or device.name or ("IHT-2PB" if iht else device.model),
+                "model": model,
                 "layout": layout,
                 "epochs": [
                     e
@@ -121,13 +164,15 @@ def discover(hass):
                         ("_battery_raw_level", "sensor"),
                         ("_battery_low_candidate", "binary_sensor"),
                     )
+                    if model == "int14_bw" or domain in {"sensor", "binary_sensor"}
                     if (entity := find(suffix, domain))
                 ],
             }
         )
     # Identical device names are common when two IHT units are installed.
+    names = [item["name"] for item in result]
     for item in result:
-        if sum(other["name"] == item["name"] for other in result) > 1:
+        if names.count(item["name"]) > 1:
             item["name"] += " / " + item["id"][-4:]
     return result
 
@@ -263,6 +308,36 @@ class Manager:
             self.publish()
             raise
 
+    def point_reading(self, entity, transport_epoch, *, station, connection, legacy_iht):
+        state = self.hass.states.get(entity)
+        value = temperature(self.hass, entity) if state else None
+        if connection == "off":
+            value, stamp, source = None, None, "probe_disconnected"
+        elif value is None:
+            stamp, source = None, "point_unavailable"
+        elif "temperature_update_epoch" in state.attributes:
+            stamp = number(state.attributes["temperature_update_epoch"])
+            source = "point_epoch" if stamp is not None else "point_epoch_unknown"
+        elif station:
+            # BLE/LAN epochs include non-temperature packets. This is the legacy
+            # INT-14-BW estimate, not proof this probe was sampled again.
+            if connection in (None, "on"):
+                stamp, source = transport_epoch, "station_packet_estimate" if transport_epoch is not None else "packet_epoch_unknown"
+            else:
+                stamp, source = None, "probe_connection_unknown"
+        else:
+            # A change in this point is evidence of a value, not evidence that
+            # identical later frames arrived. Never use last_reported or a sibling.
+            changed = getattr(state, "last_changed", None)
+            stamp = changed.timestamp() if changed is not None else None
+            if stamp is not None and transport_epoch is not None:
+                stamp = min(stamp, transport_epoch)
+            source = "value_change_only" if stamp is not None else "point_epoch_unknown"
+            if stamp is None and legacy_iht and transport_epoch is not None:
+                # Only a persisted, pre-point IHT layout, until registry rediscovery.
+                stamp, source = transport_epoch, "legacy_device_packet_estimate"
+        return {"value": value, "epoch": stamp}, source
+
     def read(self):
         result = {}
         for key, device in self.engine.data["devices"].items():
@@ -270,32 +345,86 @@ class Manager:
             epoch = max((value for value in epochs if value is not None), default=None)
             result[key] = {}
             for channel in device["layout"]:
-                state = self.hass.states.get(channel["entity"])
-                attributes = state.attributes if state else {}
-                # Older drivers only expose a device-wide epoch. A channel epoch,
-                # even when unknown, must never be replaced by another probe's data.
-                channel_epoch = number(attributes["temperature_update_epoch"]) if "temperature_update_epoch" in attributes else epoch
-                ambient_state = self.hass.states.get(channel["ambient_entity"]) if channel["ambient_entity"] else None
-                ambient_attributes = ambient_state.attributes if ambient_state else {}
+                legacy = "temperature_sensors" not in channel
+                sensors = channel.get("temperature_sensors", ())
+                if legacy:
+                    sensors = [
+                        {"id": sid, "group": group, "entity": channel[field]}
+                        for sid, group, field in (("temperature", "food", "entity"), ("ambient", "ambient", "ambient_entity"))
+                        if channel.get(field)
+                    ]
+                connection_entity = channel.get("connected_entity")
+                connection = (state_value(self.hass, connection_entity) or "unknown") if connection_entity else None
+                points, sources = {}, {}
+                for point in sensors:
+                    sid = point["id"]
+                    points[sid], sources[sid] = self.point_reading(
+                        point["entity"],
+                        epoch,
+                        station=device["model"] == "int14_bw",
+                        connection=connection,
+                        legacy_iht=legacy and device["model"] == "iht2pb" and sid == "temperature",
+                    )
+                first_food = next((point["id"] for point in sensors if point["group"] == "food"), None)
+                selected = device["channels"][channel["id"]].get("food_sensor", first_food)
+                food, ambient = points.get(selected, {}), points.get("ambient", {})
+                battery = self.hass.states.get(channel.get("battery_entity") or "")
                 result[key][channel["id"]] = {
-                    "temperature": temperature(self.hass, channel["entity"]),
-                    "ambient": temperature(self.hass, channel["ambient_entity"]),
-                    "battery": number(state_value(self.hass, channel["battery_entity"])),
+                    "sensor_readings": points,
+                    "sensor_freshness_sources": sources,
+                    "food_sensor": selected,
+                    "temperature": food.get("value"),
+                    "ambient": ambient.get("value"),
+                    "battery": number(battery.state) if battery else None,
                     "device_target": temperature(self.hass, channel.get("target_entity")),
                     "battery_raw": number(state_value(self.hass, device.get("battery_raw_entity"))),
-                    "battery_suspect": (
-                        self.hass.states.get(channel["battery_entity"]).attributes.get("report_suspect")
-                        if self.hass.states.get(channel["battery_entity"] or "")
-                        else None
-                    ),
+                    "battery_suspect": battery.attributes.get("report_suspect") if battery else None,
                     "battery_low": state_value(self.hass, device.get("battery_low_entity")) == "on",
-                    "epoch": channel_epoch,
-                    "ambient_epoch": number(ambient_attributes["temperature_update_epoch"])
-                    if "temperature_update_epoch" in ambient_attributes
-                    else epoch,
+                    "epoch": food.get("epoch"),
+                    "ambient_epoch": ambient.get("epoch"),
                 }
         self.readings = result
         return result
+
+    def check_dish_readings(self, device, channel, settings, *, starting, guarded, now):
+        if not isinstance(settings, dict):
+            raise ValueError("Invalid channel settings")
+        layout = next((row for row in device["layout"] if row["id"] == channel), None)
+        if layout is None:
+            raise ValueError("Probe is no longer registered")
+        config = device["channels"][channel]
+        # Legacy clients used unguarded commands, including
+        # before rediscovery on upgrade. Modern descriptors are always checked.
+        if "temperature_sensors" not in layout and not guarded and not {"food_sensor", "chamber_band"} & settings.keys():
+            return
+        arming = settings.get("armed") is True and (not config["armed"] or config.get("started") is None)
+        changing = any(k in settings and settings[k] != config.get(k) for k in ("food_sensor", "band", "chamber_band"))
+        if not (starting or arming or (changing and config.get("started") is not None)):
+            return  # Edits to names and timers, disarming, and closing still work offline.
+
+        band = settings.get("band", None if starting else config.get("band"))
+        chamber = settings.get("chamber_band", None if starting else config.get("chamber_band"))
+        if (band is not None and not isinstance(band, dict)) or (chamber is not None and not isinstance(chamber, dict)):
+            raise ValueError("Invalid temperature band")
+        row = self.read()[device["id"]][channel]
+        points = row["sensor_readings"]
+        default = next((sid for sid in points if sid != "ambient"), None)
+        selected = settings.get("food_sensor", default if starting else config.get("food_sensor", default))
+        if "food_sensor" in settings and (not isinstance(selected, str) or selected == "ambient" or selected not in points):
+            raise ValueError("Select an available food sensor on this probe")
+        primary = "ambient" if band and band.get("source") == "ambient" else selected
+        required = []
+        if starting or arming or "food_sensor" in settings or "band" in settings:
+            required.append(primary)
+        if chamber is not None:
+            if chamber.get("source") != "ambient" or band is not None or not selected:
+                raise ValueError("A separate chamber range requires a food point and an ambient sensor")
+            required.append("ambient")
+        for sid in required:
+            point = points.get(sid, {})
+            stamp = point.get("epoch")
+            if point.get("value") is None or stamp is None or not -60 <= now - stamp <= 120:
+                raise ValueError(f"No fresh reading for {sid or 'food sensor'}")
 
     def snapshot(self):
         return self.engine.snapshot(self.readings, time.time())
@@ -330,7 +459,7 @@ class Manager:
             if not self.engine.data["migrated"]:
                 prefix = state_value(self.hass, "input_text.inkbird_sensor_prefix") or ""
                 for key, device in self.engine.data["devices"].items():
-                    if not any(c["entity"].startswith(prefix + "_") for c in device["layout"]):
+                    if not any((c.get("entity") or "").startswith(prefix + "_") for c in device["layout"]):
                         continue
                     self.engine.data["initial_device"] = key
                     for channel in device["channels"]:
@@ -458,6 +587,15 @@ class Manager:
                 if job is None:
                     return
                 event, key, output = job
+                # The output may have waited while another announcement was playing.
+                if (event["kind"] == "early" and not self.engine.early_deliverable(event, self.readings, time.time())) or (
+                    event["kind"] in {"chamber_high", "chamber_low"}
+                    and not self.engine.chamber_deliverable(event, self.read(), time.time())
+                ):
+                    output.update(state="cancelled", error=None)
+                    await self.save()
+                    self.publish()
+                    continue
                 output.update(state="sending", attempts=output["attempts"] + 1)
                 await self.save()
                 self.publish()
@@ -527,6 +665,8 @@ class Manager:
                 event = self.engine.data["outbox"].get(payload.get("notice_id"))
                 if not event:
                     raise ValueError("Unknown notification")
+                if event["kind"] in {"chamber_high", "chamber_low"} and not self.engine.chamber_deliverable(event, self.read(), now):
+                    raise ValueError("The chamber alert is no longer current")
                 selected = {
                     key
                     for key, output in event["outputs"].items()
@@ -558,6 +698,9 @@ class Manager:
                 return self.snapshot()
             if key not in self.engine.data["devices"]:
                 raise ValueError("Unknown thermometer")
+            if action == "start" and "settings" in payload:
+                # A start with per-dish settings must identify a probe; plain start is recording-only.
+                action = "start_dish"
             if action == "test":
                 device = self.engine.data["devices"][key]
                 notice = {
@@ -602,10 +745,19 @@ class Manager:
                     self.engine.histories[row["id"]]["summary"] = deepcopy(row)
                     self.engine.event(key, now, "extended", channel=channel, expires=deadline)
                 else:
+                    settings = payload.get("settings", {})
+                    self.check_dish_readings(
+                        device,
+                        channel,
+                        settings,
+                        starting=action == "start_dish",
+                        guarded="expected_session" in payload or "expected_generation" in payload,
+                        now=now,
+                    )
                     self.engine.configure(
                         key,
                         channel,
-                        payload.get("settings", {}),
+                        settings,
                         now,
                         payload.get("cook_name", payload.get("name", "")),
                         payload.get("hours", 24),

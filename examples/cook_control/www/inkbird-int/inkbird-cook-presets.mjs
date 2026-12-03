@@ -1,4 +1,4 @@
-import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.3.0';
+import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta} from './inkbird-cook-session.mjs?v=1.4.0';
 
 const profiles = {
   food: ['Food', 'Pietanza'],
@@ -16,6 +16,20 @@ export function presetName(panel, row) {
   if (!row.builtin) return row.name;
   if (row.band) return profileName(panel, row.profile);
   return panel.t(row.name, italianFoods.get(row.id) ?? row.name);
+}
+export function presetGroups(panel, rows) {
+  const personal = [], food = [], process = [];
+  for (const row of rows) {
+    if (row.deleted) continue;
+    if (!row.builtin) personal.push(row);
+    else if (row.band) process.push(row);
+    else food.push(row);
+  }
+  return [
+    [panel.t('My presets','I miei preset'), personal],
+    [panel.t('Food presets','Preset delle pietanze'), food],
+    [panel.t('Smoking and cooking chamber','Affumicatura e camera di cottura'), process],
+  ];
 }
 const button = (action, label, icon, compact=false, primary=false) =>
   `<button type="${primary&&['save','save-as'].includes(action)?'submit':'button'}" data-library="${action}" class="${compact?'icon':primary?'primary':''}" title="${e(label)}" aria-label="${e(label)}"><ha-icon icon="mdi:${icon}"></ha-icon>${compact?'':' '+e(label)}</button>`;
@@ -75,10 +89,7 @@ export function renderPresets(panel) {
   const t = panel.t.bind(panel);
   const rows = panel.data.presets || [];
   const deleted = !!panel.libraryTrash;
-  const groups = deleted ? [[t('Trash','Cestino'), rows.filter(p=>p.deleted)]] : [
-    [t('My presets','I miei preset'), rows.filter(p=>!p.builtin && !p.deleted)],
-    [t('Built-in presets','Preset predefiniti'), rows.filter(p=>p.builtin && !p.deleted)],
-  ];
+  const groups = deleted ? [[t('Trash','Cestino'), rows.filter(p=>p.deleted)]] : presetGroups(panel, rows);
   return `<style>
     .library .toolbar input{flex:1;min-width:120px}.library ul{list-style:none;padding:0;margin:6px 0 20px}
     .library li{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 0;border-bottom:1px solid var(--divider-color)}

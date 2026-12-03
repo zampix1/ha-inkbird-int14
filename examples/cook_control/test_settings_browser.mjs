@@ -27,7 +27,7 @@ try{
   const stage=async(view,lang)=>{
     await page.goto('https://cook.invalid/dashboard/'+view);
     await page.evaluate(async({view,lang})=>{
-      await import('/local/inkbird-int/inkbird-int-cook-control.js?v=1.3.0');
+      await import('/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0');
       const state=(value,attributes={})=>({state:value,attributes});
       const states={'input_select.bbq_language':state(lang,{options:['Italiano','English']}),'sensor.inkbird_cook_control':state('active'),
         'media_player.echo_one':state('idle',{friendly_name:'Echo cucina'}),'media_player.echo_two':state('idle',{friendly_name:'Echo sala'}),
@@ -38,11 +38,24 @@ try{
         'input_select.bbq_notify_target':state('persistent_notification',{options:['persistent_notification']}),
         'input_boolean.bbq_tts_alerts':state('on'),'input_boolean.bbq_tv_alerts':state('on'),
         'sensor.renamed_probe':state('25'),'sensor.station_base_battery':state('94'),
-        'number.station_probe_1_target_high_command':state('68'),'button.station_request_snapshot':state('unknown')};
+        'number.station_probe_1_target_high_command':state('68'),'number.station_probe_1_advance_command':state('18'),'button.station_request_snapshot':state('unknown')};
       const station={id:'a',alias:'Station BBQ',model:'int14_bw',inspection:['sensor.station_base_battery','button.station_request_snapshot'],
-        layout:[{id:'1',name:'Probe 1',entity:'sensor.renamed_probe',control_entities:['number.station_probe_1_target_high_command']}],channels:{1:{name:'Dinner',armed:false}}};
+        layout:[{id:'1',name:'Probe 1',entity:'sensor.renamed_probe',control_entities:['number.station_probe_1_target_high_command','number.station_probe_1_advance_command']}],channels:{1:{name:'Dinner',armed:false}}};
       const handheld={id:'b',alias:'Termometro portatile cucina',model:'iht2pb',inspection:[],layout:[{id:'1',name:'Built-in tip',entity:'sensor.renamed_probe'}],channels:{1:{name:'Old dinner'}}};
-      const snapshot={devices:[station,handheld],history:[],tests:[
+      states['sensor.station_head']=state('113');
+      station.layout[0].ambient_entity='sensor.station_head';
+      for (let n=2;n<=4;n++){
+        const id='number.station_probe_'+n+'_advance_command';
+        states[id]=state('18');
+        station.layout.push({id:String(n),name:'Probe '+n,entity:'sensor.other_'+n,control_entities:[id]});
+        station.channels[n]={name:'Probe '+n,armed:false};
+      }
+      const points=[1,2,3,4].map(n=>({id:'food_'+n,group:'food',entity:'sensor.point_'+n}));
+      for (const [i,p] of points.entries()) states[p.entity]=state(String(48+i));
+      const multi={id:'c',alias:'Multi',model:'int14s_bw',inspection:[],layout:[{id:'2',name:'Probe 2',
+        entity:points[0].entity,ambient_entity:'sensor.station_head',
+        temperature_sensors:[...points,{id:'ambient',group:'ambient',entity:'sensor.station_head'}]}],channels:{2:{name:'Probe 2'}}};
+      const snapshot={devices:[station,handheld,multi],history:[],tests:[
         {id:'old',created:1,device_name:'Station BBQ',outputs:[{id:'voice',state:'disabled'}]},
         {id:'last',created:2,device_name:'Station BBQ',outputs:[{id:'ha',state:'accepted'},{id:'tv',state:'error',error:'ConnectionError'}]}]};
       window.writes=[];
@@ -86,11 +99,33 @@ try{
         }else if(view==='probes'){
           await page.getByRole('heading',{name:it?'Sonda 1':'Probe 1',exact:true}).waitFor();
           await page.getByText(it?'Temperatura al cuore':'Food temperature',{exact:true}).waitFor();
+          const chamber=page.getByText(it?'Camera (testa della sonda)':'Chamber (probe head)',{exact:true});
+          await chamber.waitFor();
           await page.getByText(it?'Imposta limite superiore fisico':'Set physical upper limit',{exact:true}).waitFor();
-          assert.equal(await page.locator('[data-section=native]').first().getAttribute('open'),null);
+          assert.equal(await page.locator('[data-section=native]').count(),0);
+          await page.getByText(it?'Richiedi letture al dispositivo':'Request device readings',{exact:true}).waitFor();
+          const lead=page.locator('select[data-prealarm="1"]');
+          assert.equal(await lead.count(),1);
+          assert.equal(await lead.inputValue(),'18');
+          assert.deepEqual(await lead.locator('option').allTextContents(),[it?'Disattivato':'Off',...[10,20,30,40].map(n=>n+' °C '+(it?'prima':'before'))]);
+          await page.evaluate(()=>{fixture.states['input_select.inkbird_unit']={state:'°F'};document.querySelector('inkbird-cook-card').hass={...fixture};});
+          assert.deepEqual(await lead.locator('option').allTextContents(),[it?'Disattivato':'Off',...[18,36,54,72].map(n=>n+' °F '+(it?'prima':'before'))]);
+          assert.equal(await page.evaluate(()=>window.writes.length),0);
+          await lead.selectOption('36');
+          assert.deepEqual(await page.evaluate(()=>window.writes.shift()),{domain:'number',action:'set_value',payload:{entity_id:'number.station_probe_1_advance_command',value:36}});
+          await page.evaluate(()=>{fixture.states['number.station_probe_1_advance_command'].state='unknown';document.querySelector('inkbird-cook-card').render(true);});
+          assert.ok(await lead.isDisabled());assert.equal(await lead.inputValue(),'');
           await page.locator('#device').selectOption('b');
           await page.getByRole('heading',{name:it?'Punta integrata':'Built-in tip',exact:true}).waitFor();
+          assert.equal(await lead.count(),0);
+          assert.equal(await chamber.count(),0);
           assert.equal(await page.getByText('Dinner',{exact:true}).count(),0);
+          await page.locator('#device').selectOption('c');
+          await page.getByRole('heading',{name:it?'Sonda 2':'Probe 2',exact:true}).waitFor();
+          assert.equal(await page.locator('.device-detail').count(),1);
+          for(let n=1;n<=4;n++)await page.getByText((it?'Cuore ':'Food core ')+n,{exact:true}).waitFor();
+          await chamber.waitFor();
+          assert.equal(await lead.count(),0);
           await page.locator('#device').selectOption('a');
           assert.equal(await page.evaluate(()=>window.writes.length),0);
         }else{

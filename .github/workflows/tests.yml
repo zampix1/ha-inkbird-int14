@@ -28,4 +28,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: pytest
       - name: Optional Cook Control dashboard
-        run: node examples/cook_control/test_dashboard.mjs
+        run: |
+          node examples/cook_control/test_dashboard.mjs
+          node examples/cook_control/test_cooking_ui.mjs
+          node --test examples/cook_control/test_history.mjs

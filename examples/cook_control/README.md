@@ -1,26 +1,91 @@
-# Inkbird Cook Control 1.3.0
+# Inkbird Cook Control 1.4.0
 
-[Guida in italiano](README.it.md). This is the optional Cook Control release,
-not the version of the INT thermometer driver. The [validation log](VALIDATION.md)
-includes results from older releases; those are not physical tests of 1.3.0.
+[Download the Cook Control 1.4.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.0/inkbird-cook-control-1.4.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
+
+Cook Control is an optional Home Assistant dashboard and backend for supported
+Inkbird thermometers. Start with working thermometer
+entities from the [INT integration](https://github.com/zampix1/ha-inkbird-int14)
+or the [IHT integration](https://github.com/zampix1/ha-inkbird-iht2pb-local).
+Installing the driver through HACS does not install this bundle.
 
 ## Where to go
-
-The [standalone ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.3.0/inkbird-cook-control-1.3.0.zip) includes the Italian food preset labels as well as the original English names. Changing language only changes built-in labels, never your saved recipes.
 
 | Destination | What belongs here |
 | --- | --- |
 | **Cooks (HA)** | All active dishes. Start with **New cook**, choose the probe, review targets, alerts and deadline, then confirm. Leaving a draft does not arm a probe. Finish a dish separately from ending the whole cook. |
-| **Physical thermometers** (second tab) | Select or rename a thermometer. Read temperatures, batteries and the physical limit; use the controls actually exposed by the driver. Connection diagnostics and advanced hardware controls expand on demand. Probe numbers and the IHT built-in/external labels do not change with the dish. |
-| **Presets** | Select or maintain named recipes. Saving a recipe does not change a cook; using it prepares a draft for review. |
+| **Physical thermometers** (second tab) | Select the thermometer to see its readings and native controls together. Each probe shows its available physical settings alongside its readings; the INT-14-BW prealarm has one selector instead of a duplicate raw number. IHT built-in/external labels do not change with the dish. |
+| **Presets** | Both the library and **New cook** separate **My presets**, **Food presets**, and **Smoking and cooking chamber**. Saving a preset does not change a cook; using it prepares a draft for review. |
 | **History** | Find finished sessions by date, dish or thermometer. Open a session for its readings, events and export; reusing one does not alter the archive. |
 | **Settings** (gear) | Choose alert destinations and defaults. **Thermometers** links back to physical controls. **Preferences** holds language, unit and display options. **Advanced settings** holds manual service/entity values. |
 
 HA alerts and physical alarm settings are separate. Changing an HA target does
 not program the thermometer or its buzzer. A deliberate calibration or connection
-change on the device page can affect the readings available to HA. INT-14-BW
-has four food probes with ambient readings. IHT-2PB has a built-in tip and two
-external channels, not a fourth or ambient probe.
+change on the device page can affect the readings available to HA.
+
+## Food and chamber on one probe
+
+Cook Control groups readings by **physical probe**. The table shows the layouts
+it looks for, not a guarantee of live data: only temperature sensors exposed
+unambiguously by the installed driver are included. Discovery does not unlock
+hardware writes on other models.
+
+| Probe layout | What the readings mean |
+| --- | --- |
+| INT-14-BW, INT-14-BW_WH, ING14, INT-14P-BW | Four physical probes, each with one food (internal) reading and one ambient reading. Ambient measures the air near that probe. |
+| INT-12I-BW | Two probes, each with food and ambient readings. |
+| INT-12-BW | Probe 1 measures food and ambient; probe 2 measures food only. |
+| INT-14S-BW / INT-12E-BW | Four physical probes / two physical probes, respectively. On each, **Food 1** through **Food 4** are points along the same probe, not four dishes. **Ambient** is a fifth, separate reading. |
+| INT-11I-B | One food reading; no same-probe chamber sensor. |
+| IHT-2PB | The built-in tip, **External 1** and **External 2** each provide one temperature. The two wired external probes are not two points on the tip. None provides a second, same-probe chamber reading. |
+
+On a multi-point probe, select the food point to use for the dish target. The
+other points are not averaged into that reading or used as a fallback if it
+goes stale. When the same probe also measures ambient temperature, keep the
+**food target** and optionally set **chamber limits** for the air without
+assigning a second probe. For example, with a food target of **54 °C**, a chamber target
+of **120 °C with a tolerance of ±5 °C** means the same as entering a low of
+**115 °C** and a high of **125 °C**. Enter the tolerance as a positive
+temperature difference. Changing the chamber range does not change the food target.
+
+This is **monitoring, not temperature regulation**: HA can warn that the
+chamber is outside the range, but does not adjust a heater, fan or thermometer
+setpoint. If the assigned probe has no ambient sensor, a food point or a
+reading from another probe is not a substitute for same-probe chamber monitoring.
+
+## First notification and final target
+
+| Setting | What it changes |
+| --- | --- |
+| HA first notification | For an armed food-core target, enter the **temperature at which HA should notify you**, or set it with the slider. Both controls use absolute temperatures in steps of **0.1 °C or 0.1 °F**, depending on the display unit. Choose **Off** to disable just this early notification; the final target alert stays separate. |
+| Thermometer prealarm | A supported INT-14-BW probe still offers **Off**, or **10, 20, 30 or 40 °C** below its own physical target (**18, 36, 54 or 72 °F**). Opening the page or changing an HA value does not program the device. |
+
+The built-in **Medium Steak** preset proposes a **54 °C target** and a **49 °C
+first notification**. To be notified at **48 °C**, enter **48**, not 6:
+HA stores the difference of 6 °C internally. The supported offset is 0–40 °C
+(0–72 °F), measured from the HA target; it is **not** the slider's absolute
+temperature scale. Personal presets, including copies of the steak preset, do
+not receive the new defaults. Changing language translates built-in labels,
+not personal recipes.
+
+Hardware sync is explicit and requires an **exact** supported offset. For
+example, neither 5 °C nor 6 °C is a physical setting: HA can use either
+without rounding it to a hardware step or sending a device command.
+Matching the offsets explicitly does not synchronize the targets. If the HA
+target is 80 °C and the physical target is 90 °C, a 10 °C offset on each means
+two different thresholds: 70 °C in HA and 80 °C on the device. If a hardware
+change is not confirmed, check the device separately; do not assume the HA
+save failed or that the thermometer changed.
+
+**When a probe is offline:** with HA running, you can still review presets,
+archives and a draft. Starting a new dish requires a recent reading from the
+selected sensor. A stale reading is not a new threshold crossing. If the
+station cannot report the prealarm settings for all probes, Cook Control
+does not guess the missing values or send the physical update. A saved HA
+setting alone does not confirm a write to the thermometer.
+
+The live UI check used the earlier `ui.5` draft and was cancelled before
+starting a cook. See the [validation history](VALIDATION.md) for what was
+tested offline on 1.4.0; this is not a live installation or hardware test of 1.4.0.
 
 ## Notifications and access
 
@@ -53,37 +118,35 @@ Dashboard visibility is not authorization. There is no separate non-admin
 operator role: do not grant administrator rights or remove backend checks simply
 to expose the dashboard. Existing HA service/helper permissions still apply.
 
-## Build and install in isolation
+## Install or upgrade
 
-1. From this source directory, run `python build_bundle.py` (Python 3.10+ and
-   Node.js 22+ on PATH; no npm install). The default output is
-   `inkbird-cook-control-1.3.0.zip`; `--output PATH` selects another location.
-   The bundle contains the optional backend, one YAML package, frontend modules
-   and documentation, not the INT/IHT integrations or any household data.
-2. Stage the ZIP in an empty scratch configuration directory. For an HA trial,
-   use an isolated test instance with dummy entities and no real device, voice,
-   TV or phone credentials. Never connect a restored test clone to household
-   hardware or notification providers. Do not copy test fixtures into production.
-3. Before any separately approved production upgrade, finish cooks or plan for
-   interruption. Make a restorable HA backup including private `.storage` (all
-   segments), the Cook Control backend, package, frontend, dashboard YAML and
-   exact old Lovelace resource URL. Do not publish the backup or raw archives.
-4. Merge only `custom_components/inkbird_cook_control/`,
-   `packages/inkbird_bbq.yaml` and `www/inkbird-int/` from the same ZIP into
-   the HA configuration directory. Preserve unrelated files, driver entries,
-   pairing and helpers. Enable `packages: !include_dir_named packages` under
-   the existing `homeassistant:` key if needed. Load exactly one BBQ package;
-   do not re-enable the legacy shared alert automations.
-5. Check the HA configuration, then restart the test instance. Replace the
-   existing Cook Control **JavaScript module** resource (do not add a duplicate):
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.3.0-it.1`.
-   Use [dashboard.yaml](dashboard.yaml) as the dashboard's raw configuration,
-   with strategy `custom:inkbird-cook-control`. Reload the browser/Companion app.
-6. As an administrator, verify both first-page titles, the second physical tab,
-   Presets, History and the settings gear. Check independent dishes, old archives,
-   units and delivery preferences before using the package with real outputs.
-   Static bundle extraction and browser fixtures are not a real HA restart or a
-   physical threshold/delivery test.
+1. Download the **ZIP asset**, not GitHub's source-code archive, from the
+   [Cook Control 1.4.0 release](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.0).
+   Extract it outside the HA configuration directory. It contains the Cook
+   backend, YAML package, web modules and dashboard definition, not the drivers.
+2. **Upgrading?** Finish active cooks or plan for the interruption. Make a
+   restorable HA backup including Cook Control storage and archive segments.
+   Keep the previous bundle, dashboard configuration and exact resource URL.
+   Do not delete helpers or re-pair thermometers.
+3. Copy `custom_components/inkbird_cook_control/`, `packages/inkbird_bbq.yaml`
+   and `www/inkbird-int/` from the ZIP into the corresponding locations in
+   your HA configuration. On upgrade, replace the matching Cook files with the
+   versions from the **same ZIP**; keep unrelated files. Enable packages under
+   the existing `homeassistant:` configuration if needed (for a directory named
+   `packages`, use `packages: !include_dir_named packages`). Load the BBQ
+   package once; do not re-enable old shared alarm automations.
+4. Check the HA configuration and restart **Home Assistant** to load the
+   backend and package. Refreshing a browser alone does not load Python changes.
+   In the dashboard resources, add one **JavaScript module** with this URL.
+   On upgrade, edit the existing Cook Control resource instead of adding another:
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.0`.
+5. Use the supplied [dashboard.yaml](dashboard.yaml) as the raw configuration
+   of a **dedicated Cook Control dashboard** (in the ZIP: `cook-control/dashboard.yaml`).
+   Its strategy is `custom:inkbird-cook-control`. Reload the browser or Companion app.
+6. Open the dashboard as an administrator. Check probe assignments, saved
+   presets, archives, units and alert destinations. To inspect the early alert
+   without starting a cook, open **New cook**, change the first notification
+   in the draft and cancel. No test notification or hardware change is needed.
 
 ## Rollback
 
