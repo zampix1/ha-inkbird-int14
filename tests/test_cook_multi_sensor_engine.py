@@ -272,6 +272,17 @@ def test_upgrading_live_flat_configuration_never_relabels_an_unknown_history_poi
     assert not tick(restored, 1002, food_1=47, ambient=145)
 
 
+@pytest.mark.parametrize("label, subject", [("Brisket", "Brisket"), ("Griglia", "Griglia"), ("Sonda 1", "Sabato | Kamado | 05/12")])
+def test_announcement_subject_prefers_a_short_dish_or_phase_over_the_archive_title(label, subject):
+    e = engine()
+    title = "Sabato | Kamado | 05/12"
+    e.configure("multi", "1", {"name": label, "target": 93, "armed": True}, 1000, title, new_dish=True)
+    d = e.data["devices"]["multi"]
+    assert e.notice_subject("multi", "1") == subject
+    assert e.data["index"][d["session"]]["name"] == title
+    assert cfg(e)["cook_name"] == title
+
+
 def test_partial_descriptor_missing_probe_can_expire_and_restore_and_alias_is_preserved():
     e = engine()
     d = e.data["devices"]["multi"]
@@ -284,7 +295,7 @@ def test_partial_descriptor_missing_probe_can_expire_and_restore_and_alias_is_pr
     partial["layout"] = []
     e.discover([partial])
     assert d["alias"] == "Saved alias" and cfg(e) == old
-    assert e.notice_subject("multi", "1") == "Dinner: Steak"
+    assert e.notice_subject("multi", "1") == "Steak"
     with pytest.raises(ValueError):
         patch(e, 1200, target=63)
     assert not tick(e, 1200, food_4=54, ambient=130)

@@ -1077,13 +1077,13 @@ class Engine:
 
     def notice_subject(self, key, channel):
         device = self.data["devices"][key]
+        config = device["channels"][channel]
+        phase = food_or_phase(device, channel, config["name"])
+        if phase:
+            return phase  # The dish or phase is enough; the cook title remains in history.
         row = self.data["index"].get(device["session"], {})
         cook = row.get("name", "") if row.get("named", row.get("name") != row.get("device_name")) else ""
-        cook = device["channels"][channel].get("cook_name", cook)
-        phase = food_or_phase(device, channel, device["channels"][channel]["name"])
-        if cook and phase and cook.casefold() != phase.casefold():
-            return f"{cook}: {phase}"
-        return phase or cook
+        return config.get("cook_name", cook)
 
     def enqueue(self, notice, outputs, now):
         identifier = uuid4().hex

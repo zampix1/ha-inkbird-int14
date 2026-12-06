@@ -210,7 +210,7 @@ def test_websocket_auth_and_archive_path_guards():
     ("cook", "phase", "subject"),
     [
         ("Costine", "Probe 1", "Costine"),
-        ("Costine", "Affumicatura", "Costine: Affumicatura"),
+        ("Costine", "Affumicatura", "Affumicatura"),
         ("Costine", "costine", "costine"),
         ("", "Picanha", "Picanha"),
         ("", "Sonda 1", "Sonda 1, Station BBQ"),

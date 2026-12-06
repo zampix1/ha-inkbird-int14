@@ -257,7 +257,7 @@ def test_ha_commands_and_actual_delivery_plan(monkeypatch, lang, unit, expected)
     for output in outputs.values():
         assert output["state"] == "queued"
         message = output["data"]["message"]
-        assert "Dinner: Tomahawk" in message and expected in message
+        assert "Tomahawk" in message and "Dinner" not in message and expected in message
         assert (", sonda 1" if lang == "Italiano" else ", probe 1") in message
     assert outputs["mobile"]["data"]["data"]["actions"] == []
     assert event["disambiguate"] and event["early_delta_c"] == 20
