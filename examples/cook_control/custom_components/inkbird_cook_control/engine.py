@@ -1,7 +1,7 @@
 """Independent cooks and restart-safe alert latches. No Home Assistant imports."""
 
 import math
-from copy import deepcopy
+from copy import copy, deepcopy
 from decimal import Decimal
 from uuid import uuid4
 
@@ -9,6 +9,7 @@ FRESH_SECONDS = 120
 READY_SECONDS = 30
 SAMPLE_SECONDS = 30
 DEFAULT_HOURS = 24
+CHAMBER_LOSS_SECONDS = 90
 BUILTIN_STEAK_SETTINGS = {"target": 54, "early_delta_c": 5}
 
 
@@ -48,12 +49,19 @@ def fresh(reading, now):
     return epoch is not None and -60 <= now - epoch <= FRESH_SECONDS and number(reading.get("temperature")) is not None
 
 
+def food_in_position(config, reading):
+    return not config.get("outside_food") and (
+        "position_at" not in config or (number(reading.get("epoch")) or 0) >= config["position_at"]
+    )
+
+
 NUMBERED_FOOD = ("food_1", "food_2", "food_3", "food_4")
 FOOD_POINTS = {"temperature", *NUMBERED_FOOD}
 MULTI_MODELS = {"int14s_bw", "int12e_bw"}
 FOOD_POLICIES = {"first_to_target", "food_mean"}
 CHAMBER_KINDS = {"chamber_high", "chamber_low"}
 BAND_KINDS = {"band_high", "band_low"}
+PREPARATION_KINDS = {"preparation_early", "preparation_target"}
 
 
 def sensor_groups(layout):
@@ -219,6 +227,8 @@ def probe_reading(device, channel, raw, now):
 
 def sampled_temperature(sample, channel, selected):
     point = sample["channels"].get(channel, {})
+    if point.get("outside_food"):
+        return None
     if selected in FOOD_POLICIES:
         return policy_reading(point.get("sensor_readings", {}), selected, sample["at"])["temperature"]
     if "sensor_readings" not in point:
@@ -254,6 +264,7 @@ class Engine:
         self.stall_tracking = {}
         self.options = {}
         self.data.setdefault("outbox", {})
+        self.data.setdefault("cook_groups", {})
         for preset in self.data.get("presets", []):
             if preset.get("builtin") is True and preset["id"] == "food-steak":
                 preset.update(BUILTIN_STEAK_SETTINGS)
@@ -445,6 +456,445 @@ class Engine:
         sid = self.data["devices"][key]["session"]
         if sid and sid in self.histories:
             self.histories[sid]["events"].append({"at": now, "kind": kind, **details})
+
+    @staticmethod
+    def group_text(value, limit=100, optional=False):
+        if not isinstance(value, str) or len(value.strip()) > limit or (not optional and not value.strip()):
+            raise ValueError(f"Enter text within {limit} characters")
+        return value.strip()
+
+    def group_probe(self, member):
+        device = self.data["devices"].get(member["device_id"], {})
+        config = device.get("channels", {}).get(member["channel"], {})
+        if device.get("session") == member["session"] and config.get("started") == member["started"]:
+            return device, config
+        return None, None
+
+    def groups(self):
+        return self.data["cook_groups"]
+
+    def group_for_device(self, device):
+        return next((g for g in self.groups().values() if g["ended"] is None
+                     and any(m["device_id"] == device["id"] and m["session"] == device["session"] for m in g["members"])), None)
+
+    def checked_group(self, payload):
+        ident, revision = payload.get("group_id"), payload.get("expected_revision")
+        group = self.groups().get(ident) if isinstance(ident, str) else None
+        if not group or group["ended"] is not None or type(revision) is not int or group["revision"] != revision:
+            raise ValueError("This cook has changed; refresh before retrying")
+        return group
+
+    def group_configuration(self, plan, now):
+        # Validate all members first. Only the validation copy sees tentative settings.
+        draft = copy(self)
+        draft.data = deepcopy(self.data)
+        draft.pending = deepcopy(self.pending)
+        draft.stall_tracking = deepcopy(self.stall_tracking)
+        draft.histories = {sid: {**h, "events": h["events"].copy()} for sid, h in self.histories.items()}
+        for engine in (draft, self):
+            for key, channel, patch, name in plan:
+                engine.configure(key, channel, patch, now, name or "", new_dish=name is not None)
+
+    def group_settings(self, phase, role, source):
+        if role == "reference":
+            target, delta = phase.get("target"), phase.get("early_delta_c", 0)
+            if isinstance(target, bool) or number(target) is None or number(target) <= 0:
+                raise ValueError("Set the food target")
+            return {"target": target, "early_delta_c": delta, "armed": True, "rest_auto": False}
+        if role == "chamber":
+            rule = phase.get("band")
+            if not isinstance(rule, dict) or not source or rule.get("source") not in (None, source):
+                raise ValueError("Set a chamber range for the selected probe")
+            return {"band": {**rule, "source": source}, "armed": True}
+        return {"target": 0, "armed": False}
+
+    def group_phase(self, payload, now):
+        phase = payload.get("phase")
+        if not isinstance(phase, dict) or set(phase) - {"name", "target", "early_delta_c", "band", "early_message", "target_message", "dishes"}:
+            raise ValueError("Invalid phase")
+        result = {**phase, "name": self.group_text(phase.get("name")), "at": now}
+        if "dishes" in phase:
+            rules = phase["dishes"]
+            if not isinstance(rules, dict) or len(rules) > 8:
+                raise ValueError("Invalid preparation thresholds")
+            result["dishes"] = {key: self.preparation_rule(rule) for key, rule in rules.items()}
+        else:
+            result.update(self.group_action_text(phase))
+        return result
+
+    def group_action_text(self, rule):
+        return {k: self.group_text(rule.get(k, ""), 160, optional=True) for k in ("early_message", "target_message")}
+
+    def preparation_rule(self, rule):
+        if not isinstance(rule, dict) or set(rule) - {"target", "early_delta_c", "early_message", "target_message", "probe_alerts"}:
+            raise ValueError("Invalid preparation thresholds")
+        target, lead = rule.get("target"), rule.get("early_delta_c", 0)
+        probe_alerts = rule.get("probe_alerts", False)
+        if type(target) not in (int, float) or not within_limits(target, (0.01, 350)) or (
+            type(lead) not in (int, float) or not within_limits(lead, (0, 40)) or not isinstance(probe_alerts, bool)
+        ):
+            raise ValueError("Set a valid food target and early alert")
+        return {"target": target, "early_delta_c": lead, "probe_alerts": probe_alerts, **self.group_action_text(rule)}
+
+    @staticmethod
+    def preparation_settings(rule, member_count):
+        # A one-probe preparation already announces that probe's result.
+        return {"target": rule["target"], "early_delta_c": rule["early_delta_c"],
+                "armed": rule.get("probe_alerts", False) and member_count > 1, "rest_auto": False, "stall": {"enabled": False}}
+
+    def start_group(self, payload, now, check):
+        name, phase = self.group_text(payload.get("name")), self.group_phase(payload, now)
+        members = payload.get("members")
+        if not isinstance(members, list) or not 2 <= len(members) <= 8 or not all(isinstance(m, dict) for m in members):
+            raise ValueError("Select 2 to 8 probes")
+        roles = [m.get("role") for m in members]
+        dishes = payload.get("dishes")
+        if dishes is None:
+            if "dishes" in phase or roles.count("reference") != 1 or roles.count("chamber") > 1 or any(
+                r not in ("reference", "food", "chamber") for r in roles
+            ):
+                raise ValueError("Choose one reference food probe and at most one chamber probe")
+        else:
+            if not isinstance(dishes, dict) or not 1 <= len(dishes) <= 8 or any(key not in tuple("12345678") for key in dishes):
+                raise ValueError("Choose one or more preparations")
+            dishes = {key: {"name": self.group_text(label), "started": now, "ended": None, "revision": 0}
+                      for key, label in dishes.items()}
+            if len({dish["name"].casefold() for dish in dishes.values()}) != len(dishes):
+                raise ValueError("Use a different name for each preparation")
+            if phase.get("dishes", {}).keys() != dishes.keys() or roles.count("chamber") > 1:
+                raise ValueError("Set the thresholds for each preparation and choose at most one chamber probe")
+            assigned = set()
+            for m in members:
+                key = m.get("dish_id")
+                if m.get("role") == "food" and isinstance(key, str) and key in dishes:
+                    assigned.add(key)
+                elif m.get("role") != "chamber" or key is not None:
+                    raise ValueError("Assign each food probe to one preparation")
+            if assigned != dishes.keys():
+                raise ValueError("Assign at least one probe to every preparation")
+        plan, seen = [], set()
+        for member in members:
+            key, channel, role = (member.get(k) for k in ("device_id", "channel", "role"))
+            if not isinstance(key, str) or not isinstance(channel, str) or (key, channel) in seen:
+                raise ValueError("Each probe can only be assigned once")
+            seen.add((key, channel))
+            device = self.data["devices"].get(key, {})
+            config = device.get("channels", {}).get(channel)
+            if not config or device.get("session") is not None or device["session"] != member.get("expected_session") or (
+                config["generation"] != member.get("expected_generation") or config.get("started") is not None or config["armed"]
+            ):
+                raise ValueError("Probe is no longer free; refresh before retrying")
+            dish_id = member.get("dish_id") if dishes else None
+            patch = (self.preparation_settings(phase["dishes"][dish_id], sum(m.get("dish_id") == dish_id for m in members)) if dish_id else
+                     self.group_settings(phase, role, chamber_source(device, channel)))
+            patch["name"] = self.group_text(member.get("name"))
+            if member.get("food_sensor") is not None:
+                if role == "chamber":
+                    raise ValueError("Select the food point only on meat probes")
+                patch["food_sensor"] = member["food_sensor"]
+            check(device, channel, patch, starting=True, guarded=True, now=now)
+            plan.append((key, channel, patch, name))
+        self.group_configuration(plan, now)
+        ident = uuid4().hex
+        group = {"id": ident, "name": name, "started": now, "ended": None, "revision": 0,
+                 "members": [], "phases": [phase], "tasks": {}, "checkpoints": []}
+        if dishes is not None:
+            group["dishes"] = dishes
+        for member, (key, channel, patch, _) in zip(members, plan):
+            device = self.data["devices"][key]
+            config = device["channels"][channel]
+            group["members"].append({"device_id": key, "channel": channel, "session": device["session"],
+                                     "started": config["started"], "role": member["role"], "name": patch["name"],
+                                     "device_name": device["alias"],
+                                     **({"dish_id": member["dish_id"]} if dishes and member.get("dish_id") else {}),
+                                     "source": config["band"]["source"] if member["role"] == "chamber" else
+                                     probe_reading(device, channel, {}, now)["food_sensor"]})
+            self.event(key, now, "cook_group", group_id=ident, channel=channel, role=member["role"])
+        self.groups()[ident] = group
+
+    def change_group_phase(self, group, payload, now, check):
+        phase = self.group_phase(payload, now)
+        dishes = group.get("dishes")
+        active_dishes = {key for key, dish in (dishes or {}).items() if dish["ended"] is None}
+        if ("dishes" in phase) != (dishes is not None) or (dishes is not None and phase["dishes"].keys() != active_dishes):
+            raise ValueError("Set the thresholds for each active preparation")
+        plan = []
+        for member in group["members"]:
+            dish_id = member.get("dish_id")
+            device, config = self.group_probe(member)
+            if (member["role"] == "food" and dish_id not in active_dishes) or (
+                dishes is not None and member["role"] == "chamber" and not config
+            ):
+                continue
+            if not config or (config.get("outside_food") and not dish_id):
+                raise ValueError("The reference and chamber probes must be active")
+            key, channel, role = member["device_id"], member["channel"], member["role"]
+            patch = (self.preparation_settings(phase["dishes"][dish_id], sum(m.get("dish_id") == dish_id for m in group["members"])) if dish_id else
+                     self.group_settings(phase, role, chamber_source(device, channel)))
+            check(device, channel, patch, starting=False, guarded=True, now=now)
+            plan.append((key, channel, patch, None))
+        self.group_configuration(plan, now)
+        for key in active_dishes:
+            prev = group["phases"][-1]["dishes"][key]
+            if any(prev[k] != phase["dishes"][key][k] for k in ("target", "early_delta_c")):
+                self.reset_preparation_alerts(group, key, now)
+        group["phases"].append(phase)
+        group["revision"] += 1
+        for key in {key for key, *_ in plan}:
+            self.event(key, now, "cook_phase", group_id=group["id"], name=phase["name"])
+
+    def mark_probe_position(self, key, channel, outside, now):
+        device = self.data["devices"].get(key, {})
+        config = device.get("channels", {}).get(channel)
+        if not isinstance(outside, bool) or not config or config.get("band") or config.get("started") is None:
+            raise ValueError("Select an active food probe")
+        if bool(config.get("outside_food")) == outside:
+            return
+        config["outside_food"] = outside
+        config["position_at"] = now
+        self.pending.pop((key, channel), None)
+        self.stall_tracking.pop((key, channel), None)
+        if outside:
+            for kind in ("early", "target", "stall", "snooze"):
+                self.cancel_deliveries(key, channel, kind)
+        self.event(key, now, "probe_outside_food" if outside else "probe_in_food", channel=channel)
+
+    def schedule_group_task(self, group, payload, now):
+        kind = payload.get("kind")
+        if kind not in ("check", "finish"):
+            raise ValueError("Invalid cook timer")
+        if payload.get("minutes") is None:
+            group["tasks"].pop(kind, None)
+        else:
+            minutes = number(payload["minutes"])
+            if isinstance(payload["minutes"], bool) or minutes is None or not 1 <= minutes <= 1440:
+                raise ValueError("Choose 1 to 1440 minutes")
+            at = now + minutes * 60
+            active = [c["expires"] for m in group["members"] if (c := self.group_probe(m)[1])]
+            if not active or at >= min(active):
+                raise ValueError("The timer must end before the recording deadline")
+            group["tasks"][kind] = {"at": at, **({"message": self.group_text(payload.get("message"), 160)} if kind == "check" else {})}
+        group["revision"] += 1
+
+    def finish_group(self, group, now):
+        for m in group["members"]:
+            if self.group_probe(m)[1]:
+                self.close_dish(m["device_id"], m["channel"], now)
+        for key, dish in group.get("dishes", {}).items():
+            if dish["ended"] is None:
+                self.end_preparation(group, key, now)
+        group.update(ended=now, tasks={}, revision=group["revision"] + 1)
+
+    def finish_preparation(self, group, dish_id, now):
+        dish = group.get("dishes", {}).get(dish_id) if isinstance(dish_id, str) else None
+        if not dish or dish["ended"] is not None:
+            raise ValueError("This preparation is not active")
+        for m in group["members"]:
+            if m.get("dish_id") == dish_id and self.group_probe(m)[1]:
+                self.close_dish(m["device_id"], m["channel"], now)
+        self.end_preparation(group, dish_id, now)
+        group["revision"] += 1
+        if not any(self.group_probe(m)[1] for m in group["members"]):
+            group.update(ended=now, tasks={})
+
+    def end_preparation(self, group, dish_id, now):
+        group["dishes"][dish_id]["ended"] = now
+        self.pending.pop((group["id"], dish_id, "preparation"), None)
+        self.cancel_preparation_deliveries(group["id"], dish_id)
+
+    def cancel_preparation_deliveries(self, group_id, dish_id, kind=None):
+        for notice in self.data["outbox"].values():
+            if notice.get("group_id") != group_id or notice.get("dish_id") != dish_id or (kind and notice["kind"] != kind):
+                continue
+            for output in notice["outputs"].values():
+                if output["state"] in {"queued", "error"}:
+                    output["state"] = "cancelled"
+                elif output["state"] == "sending":
+                    output["retryable"] = False
+
+    def reset_preparation_alerts(self, group, dish_id, now):
+        dish = group["dishes"][dish_id]
+        dish.update(revision=dish["revision"] + 1, since=now, early=None, reached=False)
+        dish.pop("notice_id", None)
+        self.pending.pop((group["id"], dish_id, "preparation"), None)
+        self.cancel_preparation_deliveries(group["id"], dish_id)
+
+    def preparation_reading(self, group, dish_id, readings, now):
+        members = [m for m in group["members"] if m.get("dish_id") == dish_id]
+        since = group["dishes"][dish_id].get("since", group["started"])
+        available = []
+        for m in members:
+            key, channel = m["device_id"], m["channel"]
+            device, config = self.group_probe(m)
+            if not config:
+                continue
+            row = probe_reading(device, channel, readings.get(key, {}).get(channel, {}), now)
+            if fresh(row, now) and food_in_position(config, row) and row["epoch"] >= since and row["food_sensor"] == m["source"]:
+                available.append((row["temperature"], m))
+        total, count = len(members), len(available)
+        lowest = min(available, key=lambda x: x[0]) if total and count == total else None
+        return lowest, count, total
+
+    def advance_preparations(self, group, readings, now):
+        notices, changed = [], False
+        for key, dish in group.get("dishes", {}).items():
+            if dish["ended"] is not None:
+                continue
+            member_rows = [(m, self.group_probe(m)[1]) for m in group["members"] if m.get("dish_id") == key]
+            if not any(c for _, c in member_rows):
+                ends = [d["ended"] for m, _ in member_rows for d in self.data["index"].get(m["session"], {}).get("dishes", [])
+                        if d["channel"] == m["channel"] and d["started"] == m["started"]]
+                self.end_preparation(group, key, max(ends, default=now))
+                group["revision"] += 1
+                changed = True
+                continue
+            pending = (group["id"], key, "preparation")
+            lowest, count, _ = self.preparation_reading(group, key, readings, now)
+            if not lowest or dish.get("reached"):
+                self.pending.pop(pending, None)
+                continue
+            value, coolest = lowest
+            rule = group["phases"][-1]["dishes"][key]
+            target, lead = rule["target"], rule["early_delta_c"]
+            kind = None
+            if value >= target:
+                if dish.get("early") != "past_target":
+                    dish["early"] = "past_target"
+                    self.cancel_preparation_deliveries(group["id"], key, "preparation_early")
+                    changed = True
+                since, last = self.pending.get(pending, (now, now))
+                if now - last > READY_SECONDS:
+                    since = now
+                self.pending[pending] = (since, now)
+                if now - since >= READY_SECONDS:
+                    dish["reached"] = True
+                    self.pending.pop(pending, None)
+                    kind = "target"
+            else:
+                self.pending.pop(pending, None)
+                if lead and not dish.get("early") and value >= early_threshold(target, lead, "temperature"):
+                    dish["early"] = "sent"
+                    kind = "early"
+            if kind:
+                # Anchor the event on the coldest probe's archive; the other probes remain individual raw series.
+                _, config = self.group_probe(coolest)
+                notices.append(self.group_notice(group, coolest, config, "preparation_" + kind, now, dish_id=key,
+                    dish_revision=dish["revision"], name=dish["name"], temperature=value, target=target,
+                    probe_count=count, action_message=rule[kind + "_message"]))
+                changed = True
+        return notices, changed
+
+    def group_snapshot(self, readings, now):
+        groups = deepcopy(list(self.groups().values()))
+        for g in groups:
+            for key, dish in g.get("dishes", {}).items():
+                if dish["ended"] is not None:
+                    continue
+                lowest, count, total = self.preparation_reading(g, key, readings, now)
+                checking = (g["id"], key, "preparation") in self.pending
+                dish.update(fresh_count=count, probe_count=total, minimum=lowest[0] if lowest else None,
+                            status="waiting" if not lowest else "reached" if dish.get("reached") else "confirming" if checking else "tracking")
+                notice = self.data["outbox"].get(dish.get("notice_id"), {})
+                dish["delivery"] = [
+                    {"id": name, **{k: route.get(k) for k in ("label", "state", "attempts", "error")}}
+                    for name, route in notice.get("outputs", {}).items()
+                ]
+        return groups
+
+    def group_notice(self, group, member, config, kind, now, **details):
+        key, channel = member["device_id"], member["channel"]
+        notice = {"kind": kind, "device_id": key, "device_name": member["device_name"], "channel": channel,
+                  "name": member["name"], "session": member["session"], "generation": config["generation"],
+                  "group_id": group["id"], "target": config["target"], "temperature": None, **details}
+        self.event(key, now, "alert", channel=channel, notice=deepcopy(notice))
+        return notice
+
+    def advance_groups(self, readings, now):
+        notices, changed = [], False
+        for g in self.groups().values():
+            if g["ended"] is not None:
+                continue
+            active = [(m, device, c) for m in g["members"] for device, c in (self.group_probe(m),) if c]
+            if not active:
+                ends = [self.data["index"].get(m["session"], {}).get("ended") for m in g["members"]]
+                self.finish_group(g, max(filter(None, ends), default=now))
+                changed = True
+                continue
+            if g["tasks"].get("finish", {}).get("at", float("inf")) <= now:
+                self.finish_group(g, now)
+                changed = True
+                continue
+            if (task := g["tasks"].get("check")) and task["at"] <= now:
+                m, _, c = next((p for p in active if p[0]["role"] == "reference"), active[0])
+                if now - task["at"] <= 300:
+                    notices.append(self.group_notice(g, m, c, "checkpoint", now, message=task["message"]))
+                g["checkpoints"].append({**task, "done": now, "missed": now - task["at"] > 300})
+                del g["tasks"]["check"]
+                g["revision"] += 1
+                changed = True
+            prep_notices, prep_changed = self.advance_preparations(g, readings, now)
+            notices.extend(prep_notices)
+            changed |= prep_changed
+            for m, device, c in active:
+                if m["role"] != "chamber" or not c["armed"]:
+                    continue
+                if self.group_chamber_fresh(m, device, readings, now):
+                    if "stale_since" in m:
+                        m.pop("stale_since")
+                        m.pop("stale_alerted", None)
+                        changed = True
+                elif "stale_since" not in m:
+                    m["stale_since"], changed = now, True
+                elif not m.get("stale_alerted") and now - m["stale_since"] >= CHAMBER_LOSS_SECONDS:
+                    m["stale_alerted"], changed = now, True
+                    notices.append(self.group_notice(g, m, c, "chamber_offline", now, outage=m["stale_since"]))
+        return notices, changed
+
+    def group_chamber_fresh(self, m, device, readings, now):
+        row = probe_reading(device, m["channel"], readings.get(m["device_id"], {}).get(m["channel"], {}), now)
+        source = m["source"]
+        return fresh({"temperature": row.get(source), "epoch": row.get("ambient_epoch" if source == "ambient" else "epoch")}, now)
+
+    def group_notice_current(self, notice, readings, now):
+        if notice["kind"] not in PREPARATION_KINDS | {"chamber_offline"}:
+            return True
+        group = self.groups().get(notice.get("group_id"), {})
+        if not group or group["ended"] is not None:
+            return False
+        if notice["kind"] in PREPARATION_KINDS:
+            dish_id = notice["dish_id"]
+            dish = group.get("dishes", {}).get(dish_id)
+            if not dish or dish["ended"] is not None or dish["revision"] != notice["dish_revision"]:
+                return False
+            lowest, _, _ = self.preparation_reading(group, dish_id, readings, now)
+            return bool(lowest and (notice["kind"] != "preparation_early" or dish.get("early") == "sent"))
+        for m in group["members"]:
+            if (m["device_id"], m["channel"], m.get("stale_since")) == (notice["device_id"], notice["channel"], notice.get("outage")):
+                device, c = self.group_probe(m)
+                return bool(c and c["armed"] and not self.group_chamber_fresh(m, device, readings, now))
+        return False
+
+    def group_message(self, notice):
+        device = self.data["devices"][notice["device_id"]]
+        g = self.group_for_device(device)
+        if g and notice["kind"] in {"early", "target"}:
+            return g["phases"][-1].get(notice["kind"] + "_message", "")
+        return ""
+
+    def probe_notice_context(self, device, channel, config, kind, notices):
+        if kind not in {"early", "target", "snooze"} or not (group := self.group_for_device(device)):
+            return {}, False
+        member = next((m for m in group["members"] if (m["device_id"], m["channel"], m["started"]) ==
+                       (device["id"], channel, config.get("started")) and m.get("dish_id")), None)
+        if not member:
+            return {}, False
+        dish_id = member["dish_id"]
+        details = {"probe_preparation": group["dishes"][dish_id]["name"], "group_id": group["id"], "dish_id": dish_id}
+        if sum(m.get("dish_id") == dish_id and m["channel"] == channel for m in group["members"]) > 1:
+            details["probe_thermometer"] = device["alias"]
+        covered = any(n.get("group_id") == group["id"] and n.get("dish_id") == dish_id and n["kind"] == "preparation_" + kind
+                      for n in notices)
+        return details, covered
 
     def configure(self, key, channel, patch, now, cook_name="", hours=DEFAULT_HOURS, new_dish=False):
         device = self.data["devices"][key]
@@ -822,8 +1272,7 @@ class Engine:
     def tick(self, readings, now, options=None):
         options = options or {}
         self.options = options
-        notices = []
-        changed = False
+        notices, changed = self.advance_groups(readings, now)
         for key, device in self.data["devices"].items():
             sid = device["session"]
             if sid:
@@ -864,6 +1313,7 @@ class Engine:
                     and config["target"] > 0
                     and within_limits(config["target"], limits)
                     and fresh(row, now)
+                    and food_in_position(config, row)
                 )
                 ready = food_reading and row["temperature"] >= config["target"]
                 pending_key = (key, channel)
@@ -934,6 +1384,10 @@ class Engine:
                         config[reminder] = None
                         kinds.append(reminder)
                 for kind in kinds:
+                    details, covered = self.probe_notice_context(device, channel, config, kind, notices)
+                    if covered:
+                        changed = True
+                        continue
                     notice = {
                         "device_id": key,
                         "device_name": device["alias"],
@@ -944,6 +1398,7 @@ class Engine:
                         "session": sid,
                         "generation": config["generation"],
                         "kind": kind,
+                        **details,
                     }
                     if kind == "early":
                         notice["early_delta_c"] = delta
@@ -981,6 +1436,7 @@ class Engine:
                     "target": config["target"],
                     "armed": config["armed"],
                     "food_sensor": row["food_sensor"],
+                    **({"outside_food": True} if not food_in_position(config, row) else {}),
                     **({"food_stats": row["food_stats"]} if "food_stats" in row else {}),
                     **({"sensor_readings": row["sensor_readings"]} if "sensor_readings" in row else {}),
                 }
@@ -997,7 +1453,7 @@ class Engine:
                 continue
             for channel, config in device["channels"].items():
                 row = probe_reading(device, channel, readings.get(key, {}).get(channel, {}), now)
-                if not config["armed"] or not fresh(row, now):
+                if not config["armed"] or not fresh(row, now) or not food_in_position(config, row):
                     self.stall_tracking.pop((key, channel), None)
                     continue
                 battery = number(row.get("battery"))
@@ -1088,6 +1544,8 @@ class Engine:
     def enqueue(self, notice, outputs, now):
         identifier = uuid4().hex
         self.data["outbox"][identifier] = {**deepcopy(notice), "id": identifier, "created": now, "outputs": outputs}
+        if notice["kind"] in PREPARATION_KINDS:
+            self.groups()[notice["group_id"]]["dishes"][notice["dish_id"]]["notice_id"] = identifier
         if notice["kind"] != "test":
             config = self.data["devices"][notice["device_id"]]["channels"][notice["channel"]]
             config["chamber_notice_id" if notice["kind"] in CHAMBER_KINDS else "last_notice"] = identifier
@@ -1128,7 +1586,7 @@ class Engine:
         key, channel = event["device_id"], event["channel"]
         row = probe_reading(self.data["devices"][key], channel, readings.get(key, {}).get(channel, {}), now)
         threshold = early_threshold(event["target"], event["early_delta_c"], event.get("food_sensor"))
-        return fresh(row, now) and threshold <= row["temperature"] < event["target"]
+        return fresh(row, now) and food_in_position(self.data["devices"][key]["channels"][channel], row) and threshold <= row["temperature"] < event["target"]
 
     def chamber_notice_current(self, event):
         device = self.data["devices"].get(event["device_id"], {})
@@ -1160,7 +1618,7 @@ class Engine:
         if event["kind"] not in {"early", "target", "snooze", "stall"}:
             return True
         device = self.data["devices"].get(event["device_id"])
-        if not device:
+        if not device or device.get("channels", {}).get(event["channel"], {}).get("outside_food"):
             return False
         groups = sensor_groups(probe_layout(device, event["channel"]))
         point = event.get("food_sensor", "temperature")
@@ -1239,6 +1697,7 @@ class Engine:
                 )
                 config["chamber_limits_c"] = sensor_limits(device, channel, source) if source else None
                 config["fresh"] = fresh(reading, now)
+                config["food_in_position"] = food_in_position(config, reading)
                 band = config.get("band")
                 band_source = band.get("source") if isinstance(band, dict) else None
                 if band is not None and not self.rule_valid(device, channel, band):
@@ -1309,7 +1768,7 @@ class Engine:
                         * 3600
                         / (now - window[0]["at"])
                     )
-                    if valid and fresh(reading, now)
+                    if valid and fresh(reading, now) and config["food_in_position"]
                     else None
                 )
             row["cook"] = deepcopy(self.data["index"].get(row["session"]))
@@ -1333,10 +1792,13 @@ class Engine:
                 "ha_early_alert_custom": True,
                 "grouped_probe_sensors": True,
                 "multi_food_policies": True,
+                "cross_device_cooks": True,
+                "grouped_dishes": True,
             },
             "now": now,
             "initial_device": self.data.get("initial_device"),
             "devices": result,
+            "cook_groups": self.group_snapshot(readings, now),
             "history": sorted(deepcopy(list(self.data["index"].values())), key=lambda r: r["started"], reverse=True),
             "preset": deepcopy(self.data.get("preset", {"name": "Custom", "target": 60})),
             "presets": deepcopy(self.preset_library()),
@@ -1358,6 +1820,35 @@ class Engine:
 
 def announcement(notice, device, italian, unit="C"):
     """Food names belong in speech; model codes and entity IDs do not."""
+    if notice["kind"] == "checkpoint":
+        return notice["message"]
+    if notice["kind"] == "chamber_offline":
+        status = "sonda non aggiornata. Controlla la camera." if italian else "probe stopped updating. Check the chamber."
+        return f"{notice['name']}: {status}"
+
+    def with_action(message):
+        extra = notice.get("action_message")
+        return f"{message} {extra}" if extra else message
+
+    if notice["kind"] in PREPARATION_KINDS:
+        def display(temp):
+            return f"{(temp * 9 / 5 + 32 if unit == 'F' else temp):.1f}".rstrip("0").rstrip(".")
+
+        name, minimum, target = notice["name"], display(notice["temperature"]), display(notice["target"])
+        early = notice["kind"] == "preparation_early"
+        unit_name = ("gradi Fahrenheit" if italian else "degrees Fahrenheit") if unit == "F" else ("gradi" if italian else "degrees")
+        if notice["probe_count"] == 1:
+            subject = "la sonda" if italian else "the probe"
+        else:
+            subject = "la sonda pi\u00f9 fredda" if italian else "the coolest probe"
+        if italian:
+            message = (f"{name}: preavviso. {subject.capitalize()} segna {minimum} {unit_name}. Obiettivo: {target} {unit_name}."
+                       if early else f"{name}: obiettivo di {target} {unit_name} rilevato su tutte le sonde assegnate. Verifica la cottura.")
+        else:
+            message = (f"{name}: early alert. {subject.capitalize()} reads {minimum} {unit_name}. Target: {target} {unit_name}."
+                       if early else f"{name}: all assigned probes reached {target} {unit_name}. Check the dish.")
+        return with_action(message)
+
     default = probe_label(device, notice["channel"])
     # Older queued notices predate subject snapshots; keep their original channel name.
     name = notice.get("subject", food_or_phase(device, notice["channel"], notice["name"]))
@@ -1374,6 +1865,11 @@ def announcement(notice, device, italian, unit="C"):
         name = f"{channel}, {device['alias']}"
     elif notice.get("disambiguate"):
         name = f"{name}, {device['alias']}, " + (f"sonda {notice['channel']}" if italian else f"probe {notice['channel']}")
+    if prep := notice.get("probe_preparation"):
+        probe = ("sonda " if italian else "probe ") + notice["channel"]
+        if thermometer := notice.get("probe_thermometer"):
+            probe += " " + thermometer
+        name = f"{prep}, {probe}"
     temperature = notice.get("temperature")
     if temperature is not None and unit == "F":
         temperature = temperature * 9 / 5 + 32
@@ -1417,11 +1913,11 @@ def announcement(notice, device, italian, unit="C"):
                 if italian
                 else f". Coolest: {cold} {degrees}, warmest: {hot} {degrees}"
             )
-        return f"{name}: {msg}."
+        return with_action(f"{name}: {msg}.")
     if notice["kind"] == "early":
         target = notice["target"] * 9 / 5 + 32 if unit == "F" else notice["target"]
         goal = f"{target:.1f}".rstrip("0").rstrip(".")
-        return (
+        return with_action(
             f"{name}: preavviso, {value} {degrees}. Obiettivo: {goal} {degrees}."
             if italian
             else f"{name}: early alert, {value} {degrees}. Target: {goal} {degrees}."
@@ -1458,4 +1954,4 @@ def announcement(notice, device, italian, unit="C"):
             if italian
             else f"{name} is still above the target, at {value} {degrees}."
         )
-    return f"{name} ha raggiunto {value} {degrees}." if italian else f"{name} has reached {value} {degrees}."
+    return with_action(f"{name} ha raggiunto {value} {degrees}." if italian else f"{name} has reached {value} {degrees}.")

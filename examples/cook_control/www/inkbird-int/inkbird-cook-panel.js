@@ -2,6 +2,7 @@ import {escape as e, selectedDevice, formatTemperature as temp,displayTemperatur
 import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.1';
 import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.1';
 import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.1';
+import {groupedHistory} from './inkbird-cook-session.mjs?v=1.4.1';
 
 const style = `
 :host{display:block;color:var(--primary-text-color);font:14px system-ui;letter-spacing:0;max-width:1400px;margin:0 auto;padding:12px 20px 28px}
@@ -100,7 +101,7 @@ class CookPanel extends HTMLElement {
     if(this.cookingPage){bindCooking(this);return;}
     this.bind(d);
     if(this.config.device&&d)this.mountNative(d,rows);
-    if(this.config.history&&this.history)this.draw(this.history);
+    if(this.config.history&&(this.groupHistory||this.history))this.draw(this.groupHistory?.plot||this.history);
     else if(d?.recent?.length)this.draw({summary:{layout:d.layout},samples:d.recent});
   }
   get cookingPage(){return this.config && !this.config.device && !this.config.history && !this.config.presets && !this.config.test;}
@@ -164,7 +165,10 @@ class CookPanel extends HTMLElement {
   renderHistory(){
     const t=(en,it)=>this.t(en,it);
     const filters=this.historyFilters||{}, inputs=this.historyFilterInputs||filters;
-    const archive=this.data.history.filter(r=>r.ended!=null), rows=archive.filter(r=>archiveMatches(r,filters));
+    const groups=(this.data.cook_groups||[]).filter(g=>g.ended!=null), groupIds=new Set(groups.flatMap(g=>g.members.map(m=>m.session)));
+    const archive=this.data.history.filter(r=>r.ended!=null), rows=archive.filter(r=>!groupIds.has(r.id)&&archiveMatches(r,filters));
+    const matchesGroup=groups.filter(g=>g.members.some(m=>archiveMatches({name:g.name, device_id:m.device_id,
+      started:g.started,ended:g.ended,dishes:[m]},filters)));
     const finished=this.data.history.filter(r=>r.ended==null).flatMap(r=>(r.dishes||[]).flatMap((d,i)=>
       d.ended==null?[]:[{r,d,i}]));
     const dishes=finished.filter(({r,d})=>archiveMatches({name:r.name,device_id:r.device_id,
@@ -189,6 +193,9 @@ class CookPanel extends HTMLElement {
       if(d.chamber_band)limits.push(pointLabel('ambient',t)+': '+bandText(d.chamber_band));
       return limits.length?' &middot; '+limits.join(' &middot; '):'';
     };
+    const groupRows=matchesGroup.map(g=>
+      '<div class="archive-result"><button data-history-group-open="'+e(g.id)+'" aria-pressed="'+(this.groupHistory?.group.id===g.id)+'">'+e(g.name)+
+      '</button><div>'+e(g.members.map(m=>m.name).join(', '))+'</div><div>'+e(date(g.started))+'<small>'+duration(g)+'</small></div></div>').join('');
     const list=`<h2>${t('Cooking archive','Archivio cotture')}</h2>
       <form data-history-filters class="archive-filters">
       <label class="field">${t('Food or title','Pietanza o titolo')}<input type="search" name="food" value="${e(inputs.food)}"></label>
@@ -196,19 +203,40 @@ class CookPanel extends HTMLElement {
       <label class="field">${t('Started from','Inizio dal')}<input type="date" name="from" value="${e(inputs.from)}"></label>
       <label class="field">${t('Through','Al')}<input type="date" name="to" value="${e(inputs.to)}"></label>
       <div class="row"><button type="submit"><ha-icon icon="mdi:filter-outline"></ha-icon> ${t('Filter','Filtra')}</button><button type="reset" title="${t('Clear filters','Azzera filtri')}" aria-label="${t('Clear filters','Azzera filtri')}"><ha-icon icon="mdi:filter-remove-outline"></ha-icon></button></div></form>
-      <p role="status">${t('Results','Risultati')}: ${rows.length+dishes.length}</p>
+      <p role="status">${t('Results','Risultati')}: ${rows.length+dishes.length+matchesGroup.length}</p>
       ${dishes.length?`<h3>${t('Finished dishes in open cooks','Pietanze gi\u00e0 concluse in eventi ancora aperti')}</h3>${dishes.map(({r,d,i})=>{
         return `<div class="archive-result"><div><strong>${e(d.name)}</strong><small>${e(d.cook_name||r.name)} &middot; ${e(r.device_name)} &middot; ${t('Probe','Sonda')} ${e(d.channel)}</small></div>
           <div><time datetime="${new Date(d.started*1000).toISOString()}">${e(date(d.started))}</time> &ndash; <time datetime="${new Date(d.ended*1000).toISOString()}">${e(date(d.ended))}</time>
           <small>${duration(d)} &middot; ${outcome(d.outcome)}${dishLimits(d)}</small></div>
           <button data-history-finished="${e(r.id)}" data-index="${i}"><ha-icon icon="mdi:content-copy"></ha-icon> ${t('Reuse dish','Riutilizza pietanza')}</button></div>`;
       }).join('')}` : ''}
-      <h3>${t('Archived cooks','Eventi archiviati')}</h3>${rows.map(r=>{
+      <h3>${t('Archived cooks','Eventi archiviati')}</h3>${groupRows}${rows.map(r=>{
         const foods=[...new Set((r.dishes?.length?r.dishes:r.layout||[]).map(d=>d.name).filter(Boolean))].join(', ');
         return `<div class="archive-result"><button data-history="${e(r.id)}" aria-pressed="${this.historyId===r.id}">${e(r.name)}</button><div>${e(foods)}<small>${e(r.device_name)}</small></div><div><time datetime="${new Date(r.started*1000).toISOString()}">${e(date(r.started))}</time><small>${duration(r)} &middot; ${outcome(r.outcome)}</small></div></div>`;
-      }).join('') || `<p>${t('No matching archived cooks.','Nessuna cottura archiviata corrispondente.')}</p>`}`;
+      }).join('') || (!matchesGroup.length?`<p>${t('No matching archived cooks.','Nessuna cottura archiviata corrispondente.')}</p>`:'')}`;
     const style=`<style>.archive-filters,.archive-result{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));align-items:end;gap:8px;margin:12px 0}.archive-filters select{width:100%}.archive-result{align-items:center;border-bottom:1px solid var(--divider-color);padding:8px 0;overflow-wrap:anywhere}.archive-result small{display:block}.archive-result button{text-align:left;overflow-wrap:anywhere}.archive-detail{margin:20px 0;overflow-wrap:anywhere}.archive-detail .row{margin:10px 0}@media(max-width:550px){.archive-result{grid-template-columns:1fr}.archive-result button{justify-self:start}}</style>`;
     const h=this.history;
+    if(this.groupHistory){
+      const {group:g,plot,sources}=this.groupHistory;
+      const cookEvents=[...sources.values()].flatMap(source=>source.events||[])
+        .filter(event=>['preparation_early','preparation_target','band_high','band_low','chamber_offline'].includes(event.notice?.kind) ||
+          ['probe_outside_food','probe_in_food'].includes(event.kind)).sort((a,b)=>a.at-b.at).slice(-60);
+      return style+list+'<section class="archive-detail"><h2>'+e(g.name)+'</h2><p>'+e(date(g.started))+' &middot; '+duration(g)+
+        '</p>'+Object.values(g.dishes||{}).map(d=>'<div class="event"><strong>'+e(d.name)+'</strong> &middot; '+e(date(d.ended))+'</div>').join('')+
+        '<div class="legend">'+plot.tracks.map(track=>'<span style="--line:'+track.color+';border-bottom-style:'+
+        (track.group==='chamber'?'dashed':'solid')+'">'+e(track.name+' · '+track.device_name)+' '+e(t('P','Sonda')+' '+track.channel)+'</span>').join('')+
+        '</div><canvas aria-label="'+e(t('Cook temperatures','Temperature della cottura'))+'" role="img"></canvas><small>'+
+        t('Solid: food. Dashed: chamber. Gaps: no fresh reading or probe out of food.','Continua: cuore. Tratteggio: camera. Vuoti: lettura non recente o sonda sfilata.')+
+        '</small><h3>'+t('Phases','Fasi')+'</h3>'+g.phases.map(phase=>'<div class="event">'+
+          e(date(phase.at)+' · '+phase.name+(phase.target?' · '+t('Food','Cuore')+': '+this.temp(phase.target):'')+
+            Object.entries(phase.dishes||{}).map(([id,rule])=>' · '+(g.dishes?.[id]?.name||id)+': '+this.temp(rule.target)).join('')+
+            (phase.band?' · '+t('Chamber','Camera')+': '+this.temp(phase.band.low)+' – '+this.temp(phase.band.high):''))+'</div>').join('')+
+        (g.checkpoints||[]).map(c=>'<div class="event">'+e(date(c.at)+' · '+c.message+(c.missed?' · '+t('Not sent','Non inviato') : ''))+'</div>').join('')+
+        (cookEvents.length?'<h3>'+t('Recording events','Eventi della cottura')+'</h3>'+cookEvents.map(x=>
+          '<div class="event"><small>'+e(date(x.at))+'</small> &middot; '+this.eventText(x)+'</div>').join(''):'')+
+        '<h3>'+t('Individual recordings and exports','Registrazioni ed esportazione per termometro')+'</h3><div class="row">'+
+        [...sources].map(([id,a])=>'<button data-history="'+e(id)+'">'+e(a.summary.device_name)+'</button>').join('')+'</div></section>';
+    }
     if(!h)return style+list+(this.historyLoading?`<p role="status">${t('Loading archive&hellip;','Caricamento archivio&hellip;')}</p>`:'');
     const s=archive.find(r=>r.id===h.summary.id)||h.summary;
     const drafts=historyDrafts(s,h.reuseSamples||h.samples), pages=Math.ceil(h.total_samples/1000);
@@ -245,14 +273,22 @@ class CookPanel extends HTMLElement {
   }
   eventText(event){
     const labels={settings:this.t('Probe settings saved','Impostazioni sonda salvate'),finished:this.t('Cook finished','Cottura terminata'),alert:this.t('Alarm generated','Allarme generato'),notification_result:this.t('Notification result','Esito avviso'),rest:this.t('Rest timer started','Timer riposo avviato'),snooze:this.t('Reminder postponed','Promemoria rinviato'),dismiss:this.t('Reminders cancelled','Promemoria annullati'),reminder_expired:this.t('Reminder expired','Promemoria scaduto')};
+    Object.assign(labels,{probe_outside_food:this.t('Probe taken out of food','Sonda sfilata'),
+      probe_in_food:this.t('Probe back in food','Sonda reinserita'),cook_phase:this.t('Manual phase change','Cambio fase manuale'),
+      cook_group:this.t('Multi-probe assignment','Assegnazione multisonda')});
     const parts=[labels[event.kind]||event.kind];
+    if(event.kind==='cook_phase' && event.name)parts.push(event.name);
     if(event.kind==='alert'&&event.notice){
       const n=event.notice,t=(en,it)=>this.t(en,it);
       const kind={target:t('Food target reached','Obiettivo al cuore raggiunto'),early:t('Food early warning','Preavviso al cuore'),
         chamber_high:t('Chamber above limit','Camera sopra limite'),chamber_low:t('Chamber below limit','Camera sotto limite'),
-        band_high:t('Above monitored range','Sopra intervallo monitorato'),band_low:t('Below monitored range','Sotto intervallo monitorato')}[n.kind];
+        band_high:t('Above monitored range','Sopra intervallo monitorato'),band_low:t('Below monitored range','Sotto intervallo monitorato'),
+        checkpoint:t('Cook reminder','Promemoria di cottura'),chamber_offline:t('Chamber probe offline','Sonda camera non aggiornata'),
+        preparation_early:t('Preparation early alert','Preavviso pietanza'),preparation_target:t('All assigned probes reached target','Obiettivo su tutte le sonde assegnate')}[n.kind];
       if(kind){
         parts.push(kind);
+        if(n.kind==='checkpoint' && n.message)parts.push(n.message);
+        if(['preparation_early','preparation_target'].includes(n.kind))parts.push(n.name);
         const food=['target','early'].includes(n.kind), policy=food && foodPolicies.includes(n.food_sensor);
         if(food && archiveFoodLabel(n.food_sensor,t))parts.push(archiveFoodLabel(n.food_sensor,t));
         if(Number.isFinite(n.temperature))parts.push(policy?foodValue(n.temperature,this.unit):this.temp(n.temperature));
@@ -293,6 +329,7 @@ class CookPanel extends HTMLElement {
     if(!form)return;
     const apply=filters=>{
       this.historyFilters=filters;this.historyFilterInputs={...filters};
+      this.groupHistory=null;
       if(!this.data.history.some(r=>r.id===this.historyId&&archiveMatches(r,filters))){
         this.history=this.historyId=this.historyLoading=null;
       }
@@ -307,9 +344,11 @@ class CookPanel extends HTMLElement {
       if(dish?.ended!=null)this.openDraft(historyDrafts({...row,dishes:[dish]},[])[0]);
     });
     root.querySelectorAll('[data-history]').forEach(el=>el.onclick=()=>{
+      this.groupHistory=null;
       this.historyId=el.dataset.history;this.history=null;this.historyDish=0;
       this.refreshHistory(null);
     });
+    root.querySelectorAll('[data-history-group-open]').forEach(el=>el.onclick=()=>this.refreshGroupHistory(el.dataset.historyGroupOpen));
     if(!this.history)return;
     const s=this.history.summary;
     const dish=root.querySelector('[data-history-dish]');
@@ -377,9 +416,23 @@ class CookPanel extends HTMLElement {
     }catch(err){if(this.historyLoading===request)this.error=err.message||String(err);}
     finally{if(this.historyLoading===request){this.historyLoading=null;this.render(true);}}
   }
+  async refreshGroupHistory(id){
+    const group=(this.data.cook_groups||[]).find(g=>g.id===id && g.ended!=null);
+    if(!group)return;
+    this.history=this.historyId=this.groupHistory=null;
+    const request={id};this.historyLoading=request;this.render(true);
+    try {
+      const ids=[...new Set(group.members.map(m=>m.session))];
+      const sources=new Map(await Promise.all(ids.map(async sid=>[sid,await this.call('history',{session_id:sid,mode:'overview'})])));
+      if(this.historyLoading!==request)return;
+      this.groupHistory={group,sources,plot:groupedHistory(group,sources)};
+      this.error='';
+    }catch(err){if(this.historyLoading===request)this.error=err.message||String(err);}
+    finally{if(this.historyLoading===request){this.historyLoading=null;this.render(true);}}
+  }
   draw(history){
     this.resize?.disconnect();const canvas=this.shadowRoot.querySelector('canvas');if(!canvas)return;
-    const tracks=historyTracks(history);
+    const tracks=history.tracks||historyTracks(history);
     const paint=()=>{
       const ctx=canvas.getContext('2d'),width=canvas.clientWidth,height=260,ratio=devicePixelRatio||1;
       canvas.width=width*ratio;canvas.height=height*ratio;ctx.scale(ratio,ratio);ctx.clearRect(0,0,width,height);
@@ -402,6 +455,10 @@ class CookPanel extends HTMLElement {
           previous=p.x;
         }
         ctx.stroke();
+      }
+      for(const phase of (history.phases||[]).slice(1)){
+        ctx.strokeStyle='#888';ctx.lineWidth=1;ctx.setLineDash([3,3]);ctx.beginPath();
+        ctx.moveTo(x(phase.at),top);ctx.lineTo(x(phase.at),height-bottom);ctx.stroke();ctx.setLineDash([]);
       }
     };this.resize=new ResizeObserver(paint);this.resize.observe(canvas);paint();
   }

@@ -24,6 +24,41 @@ Gli avvisi HA e gli allarmi fisici sono distinti. Cambiare l'obiettivo della
 cottura non programma il termometro o il suo cicalino. Una modifica esplicita di
 calibrazione o connessione può invece influire sulle letture usate da HA.
 
+## Cotture multisonda (versione di sviluppo)
+
+**Cottura multisonda** raggruppa da due a otto sonde, anche su termometri diversi.
+Assegna ogni sonda carne a una pietanza e, se serve, scegli una camera condivisa.
+Ogni pietanza ha preavviso, obiettivo e chiusura propri. L'avviso unico usa la
+lettura più bassa, solo se tutte le sonde assegnate sono aggiornate. Se una sonda
+manca o è sfilata, lo stato resta **Letture da verificare**, non a obiettivo.
+Le curve restano distinte. Terminare una pietanza lascia in registrazione le altre
+e la camera, anche quando usano lo stesso termometro.
+
+**Avvisa anche per le singole sonde** mantiene il preavviso e l'obiettivo dei
+singoli punti, senza confonderli con l'esito della pietanza. L'opzione è attiva
+per impostazione predefinita nelle nuove cotture multisonda ed è disattivabile
+per pietanza. Con un obiettivo di 75 °C e due letture di 75 e 74 °C può scattare
+l'avviso della prima sonda, ma non quello della pietanza. Se avviso singolo e
+collettivo coincidono, parte solo quello collettivo. Con una sola sonda non si
+duplicano gli avvisi; **Nuova cottura** mantiene gli avvisi ordinari della sonda.
+
+**Cambia fase** aggiorna insieme le soglie carne e camera senza azzerare il tempo.
+Puoi indicare cosa controllare al preavviso e all'obiettivo. **Promemoria** e
+**Termina tra…** sono timer singoli e annullabili. L'obiettivo al cuore non chiude
+la cottura. Se la camera armata resta non aggiornata per 90 secondi dopo essere
+diventata non recente, Cook Control invia un avviso separato; il ritorno di una
+lettura aggiornata lo riarma.
+
+Usa **Sfilata** quando togli una sonda dal cibo e **Reinserita** quando la rimetti.
+I dati grezzi restano salvati, ma quel tratto non entra nel grafico del cuore
+e gli avvisi della sonda riprendono solo con una lettura nuova. Un salto di
+temperatura da solo non viene classificato come guasto.
+
+Lo storico mostra una sola cottura, con le fasi e tutte le curve. Il dettaglio
+e l'esportazione per termometro restano accessibili; gli archivi precedenti non
+vengono uniti o riscritti. Servono dashboard e backend di sviluppo corrispondenti:
+il pacchetto 1.4.1 pubblicato sopra non comprende queste funzioni.
+
 ## Quale lettura usare?
 
 **Se hai installato lo ZIP 1.4.0**, la scheda per il solo forno chiede la **Sorgente lettura**. **Sensore ambiente** è la testa esposta della sonda wireless selezionata. **Sonda dedicata** usa invece la lettura principale della sonda che hai già scelto: non seleziona una seconda sonda. Usa questa opzione con una **sonda esterna cablata** dell’IHT-2PB posizionata nel forno. Non usare la punta di una sonda wireless per misurare l’aria.

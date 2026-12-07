@@ -24,6 +24,39 @@ HA alerts and physical alarm settings are separate. Changing an HA target does
 not program the thermometer or its buzzer. A deliberate calibration or connection
 change on the device page can affect the readings available to HA.
 
+## Multi-probe cooks (development builds)
+
+**Multi-probe cook** groups two to eight probes, even on different thermometers.
+Assign each food probe to a dish and optionally choose one shared chamber probe.
+Every dish has its own early alert, target and finish command. One alert uses
+the lowest assigned food reading, and only if all of those readings are fresh.
+An offline or removed probe puts that dish in **Check readings**, not at target.
+The curves remain separate. Finishing a dish leaves the other dishes and oven
+recording, even when they use the same thermometer.
+
+**Also alert for individual probes** keeps each probe's early and target
+notifications distinct from the dish's result. This is on by default for new
+multi-probe cooks and can be turned off per dish. At a 75 °C target, readings
+of 75 and 74 °C can trigger the first probe's alert, but not the dish alert.
+When both alerts coincide, only the dish alert is sent. A one-probe dish
+never sends duplicates; **New cook** still uses its ordinary probe alerts.
+
+**Change phase** changes the food and chamber thresholds together without restarting
+the clock. Optional phase texts can say what to check at the early or target alert.
+**Reminder** and **Stop in…** are one-off, cancellable timers. A target alert never
+ends a cook. An armed group chamber probe that remains stale generates a separate
+notification after 90 seconds of stale status; reconnecting rearms it.
+
+Use **Out of food** when removing a food probe and **Back in food** when reinserting
+it. Cook Control preserves the raw data, but leaves a gap in the food graph and
+suspends temperature alerts until a fresh reading after reinsertion. A change in
+temperature alone is not proof of a fault.
+
+The archive displays one timeline for the group, with phase markers and separate
+traces. The individual device recordings and downloads remain accessible; legacy
+archives are not merged or rewritten. This workflow needs the matching development
+backend and frontend; it is not in the published 1.4.1 ZIP linked above.
+
 ## Which reading do I use?
 
 **If you installed the 1.4.0 ZIP**, the oven-only form asks for a **Reading source**. **Ambient sensor** means the exposed head of the selected wireless probe. **Dedicated probe** means the primary reading of the probe you already selected; it does not select a second probe. Use that option with an IHT-2PB **external wired** probe placed in the oven. Do not use a wireless food tip to measure oven air.

@@ -1,5 +1,22 @@
 # Changelog
 
+## Cook Control - unreleased
+
+- One cook can group multiple dishes across thermometers, with separate food
+  curves, one optional shared chamber probe and a common timeline. Finishing
+  one dish leaves the other dishes and the chamber recording.
+- A dish alert uses the lowest reading only when every assigned probe has a
+  fresh reading. Optional probe-specific early and target alerts identify
+  the probe; they do not declare the whole dish at target. Coincident probe
+  and dish alerts are combined into the dish alert.
+- Change phase without restarting the clock. Schedule a one-off reminder or
+  recording stop from the cook, and get a separate warning if the chamber
+  probe stays stale.
+- Mark probes out of the food and back in. Raw readings are retained, but
+  out-of-food readings are not plotted or used as food measurements.
+- Announcements use the dish or phase name instead of reading out the full
+  archive title. Existing archives and the single-probe workflow are retained.
+
 ## Cook Control 1.4.1 - live cooking grid and oven status
 
 - Active dishes now use a responsive grid: four fit in a 2×2 layout and

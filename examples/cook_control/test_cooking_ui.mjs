@@ -7,7 +7,7 @@ import {readFile,mkdir} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {probeFigure,probeColor} from './www/inkbird-int/inkbird-cook-visuals.mjs';
-import {csv,historyDrafts,historyTracks,recordedPoint} from './www/inkbird-int/inkbird-cook-session.mjs';
+import {csv,groupedHistory,historyDrafts,historyTracks,recordedPoint} from './www/inkbird-int/inkbird-cook-session.mjs';
 globalThis.HTMLElement=class {};
 const registry=new Map();
 globalThis.customElements={get:n=>registry.get(n),define:(n,c)=>registry.set(n,c)};
@@ -32,6 +32,17 @@ const states={'input_number.bbq_rest_minutes':{state:'10'},'input_select.inkbird
 const p=Object.create(Panel.prototype);
 Object.assign(p,{language:'Italiano',data:structuredClone(data),_hass:{states},config:{},render(){}});
 const before=structuredClone(p.data), html=p.renderCook();
+{
+  const member={device_id:'station',channel:'1',session:'session-station',started:now-120,role:'reference',source:'temperature'};
+  const a={summary:{dishes:[{channel:'1',started:now-120,ended:now-30}]},samples:[
+    {at:now-110,channels:{1:{temperature:64}}},
+    {at:now-80,channels:{1:{temperature:1.5,outside_food:true}}},
+    {at:now-50,channels:{1:{temperature:66}}},
+    {at:now-10,channels:{1:{temperature:90}}}]};
+  const graph=groupedHistory({started:now-120,ended:now,members:[member],phases:[]},new Map([[member.session,a]]));
+  assert.deepEqual(graph.tracks[0].points.map(point=>point.y),[64,null,66,null]);
+  assert.match(csv(a),/"1.5"/,'Keep the reading taken outside the food in the raw export');
+}
 assert.deepEqual(before,p.data);
 assert.equal((html.match(/class="cook-dish"/g)||[]).length,3);
 for(const value of ['Pietanze in corso','Costine','Camera','Filetto','Affumicatore','Station / Sonda 1','Portatile / Punta integrata','80.0°C','106.0°C','Avviso sopra limite','Avvisi HA spenti','Trascorso','Scadenza','Libere e online (2)','Offline / senza lettura recente (2)']) assert.ok(html.includes(value),value);
@@ -680,12 +691,185 @@ async function gridTests(page,{action,fld,row,requests,latest,snap}) {
   }
 }
 
+async function multiProbeCookTests(page,{latest,snap}) {
+  const set=fixture=>page.evaluate(data=>{window.panel.data=data;window.panel.config={};window.panel.render(true);},fixture);
+  const fixture={devices:[
+    device('one','Station',{'1':free(1),'4':free(4)}),
+    device('two','Portatile',{'2':{...free(2),temperature:118},'3':free(3)},true)
+  ],capabilities:{cross_device_cooks:true,ha_early_alert:true},history:[],cook_groups:[]};
+  for(const d of fixture.devices){d.session=null;d.cook=null;}
+  await set(fixture);
+  const button=mode=>page.locator('[data-group-action="'+mode+'"]');
+  const field=name=>page.locator('[data-group-form] [name="'+name+'"]');
+  const submit=()=>page.locator('[data-group-form] [type=submit]').click();
+  await button('start').click();
+  await field('name').fill('Cappello del prete');
+  await field('phase').fill('Affumicatura');
+  await field('role0').selectOption('reference');
+  await field('label0').fill('Parte spessa');
+  await field('role1').selectOption('food');
+  await field('role2').selectOption('chamber');
+  await field('role3').selectOption('food');
+  await field('target').fill('77');
+  await field('early').fill('70');
+  await submit();
+  const result=await latest();
+  assert.equal(result.action,'group_start');
+  const {members,phase}=result.payload;
+  assert.deepEqual(members.map(m=>[m.device_id,m.channel,m.role]),[['one','1','reference'],['one','4','food'],['two','2','chamber'],['two','3','food']]);
+  assert.equal(phase.early_delta_c,7);
+  assert.equal(phase.band.low,110);
+  const current=structuredClone(fixture), group={id:'cook-one',name:result.payload.name,started:now-600,ended:null,revision:0,
+    phases:[{...phase,at:now-600}],tasks:{},checkpoints:[],members:[]};
+  for(const m of members){
+    const d=current.devices.find(x=>x.id===m.device_id);
+    d.session='session-'+d.id;d.cook={id:d.session,name:group.name,started:group.started};
+    Object.assign(d.channels[m.channel],{name:m.name,started:group.started,expires:now+3600,armed:m.role!=='food',
+      ...(m.role==='reference'?{target:77,early_delta_c:7}:{}),
+      ...(m.role==='chamber'?{target:0,band:{...phase.band,source:'temperature'}}:{})});
+    group.members.push({...m,source:'temperature',session:d.session,started:group.started,device_name:d.alias});
+  }
+  current.cook_groups.push(group);
+  await set(current);
+  assert.equal(await page.locator('[data-cook-group] .cook-dish').count(),4);
+  assert.equal(await page.locator('[data-cook-group] .dish-oven').count(),0,'No wireless heads mixed into the dedicated chamber reading');
+  await snap('cook-multi-probe',page.locator('.cook-home'));
+  await button('phase').click();
+  await field('phase').fill('Wrap');
+  await field('target').fill('95');await field('early').fill('92');await field('oven').fill('145');
+  await submit();
+  const changed=await latest();assert.equal(changed.action,'group_phase');assert.equal(changed.payload.expected_revision,0);
+  assert.deepEqual([changed.payload.phase.target,changed.payload.phase.band.low,changed.payload.phase.band.high],[95,135,155]);
+  await button('phase').click();await field('phase').fill('Affumicatura e arrosto');
+  await field('band_mode').selectOption('range');
+  await field('low').fill('105');await field('high').fill('190');await field('margin').fill('3');
+  await submit();
+  assert.deepEqual((await latest()).payload.phase.band,{low:105,high:190,delay:5,margin:3});
+  await button('check').click();await field('minutes').fill('30');await field('message').fill('Controlla il bark');await submit();
+  const check=await latest();assert.equal(check.action,'group_timer');assert.equal(check.payload.message,'Controlla il bark');
+  await button('finish-timer').click();await submit();
+  const finish=await latest();assert.equal(finish.payload.minutes,20);assert.equal(finish.payload.kind,'finish');
+  await page.locator('article[data-device=one][data-probe="1"] [data-cook-action=position]').click();
+  assert.equal((await latest()).action,'probe_position');
+  await page.evaluate(()=>{
+    const p=window.panel,c=p.data.devices.find(d=>d.id==='one').channels['1'];
+    Object.assign(c,{outside_food:true,food_in_position:false,temperature:1.5});
+    p.render(true);
+  });
+  const removed=page.locator('article[data-device=one][data-probe="1"]');
+  assert.match(await removed.locator('.dish-primary').innerText(),/Lettura fuori dalla pietanza.*1\.5°C/s);
+  assert.match(await removed.locator('.dish-condition').innerText(),/Sonda fuori dalla pietanza/);
+  await removed.locator('[data-cook-action=position]').click();
+  assert.equal((await latest()).payload.outside,false);
+  await set(current);
+  const width=page.viewportSize();
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.locator('[data-cook-group]').evaluate(el=>el.scrollWidth <= el.clientWidth+1));
+  await snap('cook-multi-probe-mobile',page.locator('.cook-home'));
+  await page.setViewportSize(width);
+  await page.evaluate(({current,group,now})=>{
+    const p=window.panel, closed={...group,ended:now,phases:[...group.phases,{...group.phases[0],name:'Wrap',at:now-300}]};
+    const cookRows=current.devices.map(d=>({...d.cook,ended:now,device_id:d.id,device_name:d.alias,outcome:'finished',layout:d.layout}));
+    window.groupArchives=Object.fromEntries(current.devices.map((d,i)=>[d.session,{summary:cookRows[i],events:[],samples:
+      [now-600,now-570,now-540].map((at,index)=>({at,channels:Object.fromEntries(Object.keys(d.channels).map(ch=>
+        [ch,{temperature:(d.id==='two' && ch==='2'?120:60)+index}]))}))}]));
+    p.data={...current,cook_groups:[closed],history:cookRows};p.config={history:true};p.render(true);
+  },{current,group,now});
+  assert.equal(await page.locator('.archive-result').count(),1);
+  await page.locator('[data-history-group-open]').click();
+  await page.locator('canvas').waitFor();
+  assert.equal(await page.locator('.archive-detail .legend span').count(),4);
+  assert.ok(await page.locator('canvas').evaluate(c=>c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(x=>x>0)));
+  await snap('cook-multi-probe-history',page.locator('.archive-detail'));
+  await page.evaluate(()=>{window.groupArchives=null;window.panel.groupHistory=null;window.panel.historyLoading=null;window.requests=[];window.services=[];});
+  console.log('PASS cross-device cook: assignment, phase, probe position, timers and grouped archive at desktop/mobile sizes.');
+}
+
+async function independentPreparationsTest(page,{latest,snap}) {
+  const set=fixture=>page.evaluate(data=>{window.panel.data=data;window.panel.config={};window.panel.render(true);},fixture);
+  const fixture={devices:[
+    device('one','Station',{'1':free(1),'3':free(3),'4':free(4)}),
+    device('two','Portatile',{'2':{...free(2),temperature:170}},true)
+  ],capabilities:{cross_device_cooks:true,grouped_dishes:true,ha_early_alert:true},history:[],cook_groups:[]};
+  for(const d of fixture.devices){d.session=null;d.cook=null;}
+  await set(fixture);
+  const button=mode=>page.locator('[data-group-action="'+mode+'"]');
+  const field=name=>page.locator('[data-group-form] [name="'+name+'"]');
+  const submit=()=>page.locator('[data-group-form] [type=submit]').click();
+  await button('start').click();
+  await field('name').fill('Pranzo al kamado');
+  await field('dish_count').selectOption('2');
+  await field('dish_name1').fill('Faraona');await field('dish_name2').fill('Coniglio');
+  await field('role0').selectOption('dish:1');await field('role1').selectOption('dish:1');
+  await field('role2').selectOption('dish:2');await field('role3').selectOption('chamber');
+  assert.equal(await field('role0').locator('option[value="dish:1"]').textContent(),'Faraona');
+  await field('target1').fill('75');await field('early1').fill('70');await field('target2').fill('75');await field('early2').fill('70');
+  assert.ok(await field('probe_alerts1').isChecked());
+  await field('probe_alerts2').uncheck();
+  await field('band_mode').selectOption('range');await field('low').fill('105');await field('high').fill('190');
+  await submit();
+  const request=await latest();assert.equal(request.action,'group_start');
+  assert.deepEqual(request.payload.dishes,{'1':'Faraona','2':'Coniglio'});
+  assert.deepEqual(request.payload.members.map(x=>[x.channel,x.dish_id]),[['1','1'],['3','1'],['4','2'],['2',undefined]]);
+  assert.equal(request.payload.phase.dishes['1'].early_delta_c,5);
+  assert.equal(request.payload.phase.dishes['1'].probe_alerts,true);
+  assert.equal(request.payload.phase.dishes['2'].probe_alerts,false);
+  const current=structuredClone(fixture), group={id:'roasts',name:request.payload.name,started:now-600,ended:null,revision:0,
+    phases:[{...request.payload.phase,at:now-600}],tasks:{},checkpoints:[],members:[],dishes:{
+      '1':{name:'Faraona',ended:null,probe_count:2,fresh_count:2,minimum:74,status:'tracking'},
+      '2':{name:'Coniglio',ended:null,probe_count:1,fresh_count:1,minimum:72,status:'tracking'}
+    }};
+  for(const [i,m] of request.payload.members.entries()){
+    const d=current.devices.find(x=>x.id===m.device_id);
+    d.session='session-'+d.id;d.cook={id:d.session,name:group.name,started:group.started};
+    Object.assign(d.channels[m.channel],{name:m.name,started:group.started,expires:now+3600,armed:m.role==='chamber',
+      temperature:[75,74,72,170][i],target:m.dish_id?75:0,early_delta_c:m.dish_id?5:0,
+      ...(m.role==='chamber'?{band:{...request.payload.phase.band,source:'temperature'}}:{})});
+    group.members.push({...m,source:'temperature',session:d.session,started:group.started,device_name:d.alias});
+  }
+  current.cook_groups.push(group);await set(current);
+  const guinea=page.locator('[data-preparation-card="1"]'), rabbit=page.locator('[data-preparation-card="2"]');
+  assert.match(await page.locator('.cook-home > .cook-heading h2').innerText(),/Pietanze in corso \(2\)/);
+  assert.match(await page.locator('[data-cook-group]').innerText(),/Camera condivisa.*170\.0°C/s);
+  assert.equal(await guinea.locator('.cook-dish').count(),2);
+  assert.equal(await rabbit.locator('.cook-dish').count(),1);
+  assert.match(await guinea.innerText(),/Minima 74\.0°C/);
+  assert.doesNotMatch(await guinea.innerText(),/Obiettivo rilevato/);
+  const initial=page.viewportSize();
+  for(const width of [1180,390,320]){
+    await page.setViewportSize({width,height:850});
+    assert.ok(await page.locator('[data-cook-group]').evaluate(el=>el.scrollWidth <= el.clientWidth+1));
+    if(width===390)await snap('cook-two-preparations-mobile',page.locator('.cook-home'));
+  }
+  await page.setViewportSize(initial);
+  Object.assign(group.dishes['1'],{minimum:null,fresh_count:1,status:'waiting'});
+  await set(current);
+  assert.match(await guinea.innerText(),/Letture da verificare.*1\/2/);
+  assert.doesNotMatch(await guinea.innerText(),/Minima /);
+  page.once('dialog',dialog=>dialog.accept());
+  await guinea.locator('[data-group-action=finish-preparation]').click();
+  assert.deepEqual((await latest()).payload,{group_id:'roasts',expected_revision:0,dish_id:'1'});
+  assert.equal((await latest()).action,'group_finish_dish');
+  group.dishes['1'].ended=now;
+  for(const ch of ['1','3'])Object.assign(current.devices[0].channels[ch],{started:null,armed:false});
+  await set(current);
+  assert.equal(await guinea.count(),0);
+  assert.equal(await rabbit.locator('.cook-dish').count(),1);
+  assert.equal(await page.locator('article[data-device=two][data-probe="2"]').count(),1);
+  await button('phase').click();
+  assert.equal(await field('target1').count(),0);
+  assert.equal(await field('target2').inputValue(),'75');
+  await button('close').click();
+  await page.evaluate(()=>{window.requests=[];window.services=[];});
+  console.log('PASS independent preparations: dual-probe minimum, missing status, shared chamber and scoped finish.');
+}
+
 async function browserTests() {
   const {chromium}=await import(process.env.COOK_PLAYWRIGHT?pathToFileURL(process.env.COOK_PLAYWRIGHT):'playwright');
   const browser=await chromium.launch({headless:true,...(process.env.COOK_BROWSER?{executablePath:process.env.COOK_BROWSER}:{})});
   try {
     await browserCases(browser,true);
-    if(!process.argv.includes('--grid-only') && !process.argv.includes('--oven-only'))await browserCases(browser,false);
+    if(!['--grid-only','--oven-only','--group-only'].some(flag=>process.argv.includes(flag)))await browserCases(browser,false);
   } finally {await browser.close();}
 }
 async function browserCases(browser,gridOnly) {
@@ -719,6 +903,7 @@ async function browserCases(browser,gridOnly) {
         window.requests.push(message);
         if(window.failOnce){window.failOnce=false;throw new Error('Rejected fixture');}
         const updated=structuredClone(p.data), {action,payload}=message;
+        if(action==='history' && window.groupArchives)return structuredClone(window.groupArchives[payload.session_id]);
         const device=updated.devices.find(x=>x.id===payload.device_id);
         if(window.applyCook && ['configure','start_dish'].includes(action)) {
           const c=device.channels[payload.channel];
@@ -767,6 +952,12 @@ async function browserCases(browser,gridOnly) {
       }); assert.deepEqual(bad,[],'Visible controls fit their viewport');
     }
     if(gridOnly){
+      if(process.argv.includes('--browser') || process.argv.includes('--group-only')){
+        await multiProbeCookTests(page,{latest,snap});
+        await independentPreparationsTest(page,{latest,snap});
+        if(process.argv.includes('--group-only')){assert.deepEqual(errors,[]);assert.deepEqual(denied,[]);return;}
+        await page.evaluate(fixture=>{window.panel.data=fixture;window.panel.config={};window.panel.render(true);},data);
+      }
       const ovenOnly=process.argv.includes('--oven-only');
       if(ovenOnly || !process.argv.includes('--grid-only'))await ovenReadoutTests(page);
       if(!ovenOnly)await gridTests(page,{action,fld,row,requests,latest,snap});
@@ -1633,5 +1824,5 @@ async function multiPolicyTests(page,{reset,start,edit,action,fld,row,requests,l
   assert.equal(narrow.margin,(narrow.high-narrow.low)/4);
   console.log('PASS multipoint policies: one target, peak vs full mean, C/F min/max and coverage, no partial mean or cross-lane fallback, archived operands and legacy points.');
 }
-if(['--browser','--grid-only','--oven-only'].some(flag=>process.argv.includes(flag))) await browserTests();
+if(['--browser','--grid-only','--oven-only','--group-only'].some(flag=>process.argv.includes(flag))) await browserTests();
 

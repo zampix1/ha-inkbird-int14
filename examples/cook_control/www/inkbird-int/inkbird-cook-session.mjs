@@ -194,6 +194,7 @@ export function archiveFoodStats(stats,unit,t) {
 
 // Engine.sample retains raw values and point epochs. Only plot a point that was fresh at sample time.
 export function recordedPoint(channel,id,at) {
+  if(channel?.outside_food && id!=='ambient')return null;
   if(foodPolicies.includes(id)) {
     if(channel?.food_sensor!==id)return null;
     if(channel.sensor_readings)return foodOperand(id,key=>{
@@ -238,4 +239,18 @@ export function historyTracks(history){
     const hue=((Number(channel)-1)*53+pointIds.indexOf(id)*97+166)%360;
     return {channel,id,group:id==='ambient'?'chamber':'food',color:`hsl(${hue},65%,42%)`,points};
   }));
+}
+
+export function groupedHistory(group, archives){
+  return {
+    samples:[{at:group.started},{at:group.ended}],
+    phases:group.phases,
+    tracks:group.members.flatMap((m,i)=>{
+      const archive=archives.get(m.session);
+      if(!archive)return [];
+      const ended=archive.summary.dishes?.find(d=>d.channel===m.channel && d.started===m.started)?.ended ?? group.ended;
+      const points=sampleSeries(archive,s=>s.at>=m.started && s.at<=ended?recordedPoint(s.channels[m.channel],m.source,s.at):null);
+      return [{...m,group:m.role==='chamber'?'chamber':'food',points,color:'hsl('+((166+i*53)%360)+',65%,42%)'}];
+    })
+  };
 }

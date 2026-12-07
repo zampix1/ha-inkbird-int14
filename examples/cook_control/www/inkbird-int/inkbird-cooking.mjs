@@ -29,6 +29,11 @@ const elapsed = start => {
 function probes(p) {
   return (p.data.devices || []).flatMap(d => d.layout.map(l => ({d, l, c:d.channels[l.id]})).filter(r => r.c));
 }
+const liveGroups=p=>(p.data.cook_groups||[]).filter(g=>g.ended==null);
+const membersOf=(p,g)=>probes(p).filter(r=>hasDish(r.d,r.c) && g.members.some(m=>sameProbe(r,m) &&
+  m.session===session(r.d) && m.started===r.c.started));
+const groupOf=(p,r)=>liveGroups(p).find(g=>g.members.some(m=>sameProbe(r,m) && m.session===session(r.d) && m.started===r.c.started));
+const preparationOf=(p,r)=>groupOf(p,r)?.members.find(m=>sameProbe(r,m))?.dish_id;
 function fresh(r, source = 'temperature') {
   const c = r.c;
   if (!finite(c[source]) || (source==='ambient' && !r.l.ambient_entity)) return false;
@@ -143,6 +148,8 @@ const option = (value, label, selected, disabled=false) => '<option value="' + e
 const section = (p, key, label, content, forceOpen=false) => '<details data-section="' + e(key) + '" ' + (forceOpen || p.openCards?.has('undefined:'+key)?'open':'') + '><summary>' + e(label) + '</summary>' + content + '</details>';
 
 export const cookingStyle = [
+  '.cook-cohort{border-block-start:1px solid var(--divider-color);margin:16px 0;padding-top:12px}.cook-cohort .cook-heading h2{overflow-wrap:anywhere}.group-form fieldset{min-width:0}.group-probe-row{display:flex;align-items:end;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--divider-color);padding:8px 0}.group-probe-row strong{flex:1 1 190px;overflow-wrap:anywhere}.group-probe-row label{flex:1 1 145px}.group-probe-row select{width:100%}',
+  '.cook-preparation{padding-top:8px;margin:12px 0;border-top:1px solid var(--divider-color)}.cook-preparation h3{overflow-wrap:anywhere}',
   compareStyle,
   '.cook-home,.cook-form{display:grid;gap:16px;margin:18px 0;overflow-wrap:anywhere}',
   '.cook-heading,.dish-head,.dish-ops{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
@@ -239,23 +246,26 @@ function delivery(p, r, chamber=false) {
 export function dishLive(p, d, l) {
   const r = {d, l, c:d.channels[l.id]}, c = r.c;
   if (!hasDish(d,c)) return '';
-  const b=c.band, t=p.t.bind(p), started=c.started ?? d.cook?.started;
+  const b=c.band, t=p.t.bind(p), started=c.started ?? d.cook?.started, preparation=preparationOf(p,r);
   const food=grouped(p,r)?c.food_sensor || foods(p,r)[0]?.id:'temperature';
   const validSource=!b || (!!ovenSource(p,r) && b.source===ovenSource(p,r));
   const src=b?b.source:food;
   const kind=b?'oven':'food';
   const v=reading(p,r,src), recent=v.fresh, measured=v.value;
   const label=!validSource?p.t('Oven/BBQ','Forno/BBQ'):b && wired(r)?ovenLabel(p,r):grouped(p,r)?pointName(p,src):sourceName(p,b);
-  const condition = !validSource?p.t('Edit the dish: this is not an oven sensor.','Modifica la pietanza: questo non è un sensore forno.') : !c.armed ? p.t('HA alerts off','Avvisi HA spenti') : !recent ? p.t('Awaiting reading','In attesa di lettura') :
+  const condition = !b && c.outside_food ? t('Probe out of food','Sonda fuori dalla pietanza') :
+    !b && c.food_in_position===false ? t('Waiting for a reading after reinsertion','In attesa della lettura dopo il reinserimento') :
+    preparation?(c.armed?t('Probe and dish alerts','Avvisi sonda e pietanza'):t('Alerts on the preparation','Avvisi sulla pietanza')) :
+    !validSource?p.t('Edit the dish: this is not an oven sensor.','Modifica la pietanza: questo non è un sensore forno.') : !c.armed ? p.t('HA alerts off','Avvisi HA spenti') : !recent ? p.t('Awaiting reading','In attesa di lettura') :
     b ? (c.band_state === 'high' ? p.t('High alert','Avviso sopra limite') : c.band_state === 'low' ? p.t('Low alert','Avviso sotto limite') : measured > b.high ? p.t('Above maximum','Sopra il massimo') : b.low != null && measured < b.low ? p.t('Below minimum','Sotto il minimo') : p.t('Within range','In intervallo')) :
     c.reached ? p.t('Target reached','Obiettivo raggiunto') : c.status === 'ready' ? p.t('Confirming target','Verifica obiettivo') : p.t('HA alerts on','Avvisi HA attivi');
-  const head=!b && hasAmbient(p,r);
+  const head=!b && hasAmbient(p,r) && !groupOf(p,r);
   const trendLabel=p.t('Temperature trend','Andamento temperatura')+' / '+label+(head?' + '+chamberTitle(p):'');
   const recentSamples=(d.recent || []).filter(s=>finite(s.at) && s.at>=(started ?? 0));
   const guide=(id,label,value)=>({id,label,value});
   const bandGuides=band=>[guide('low',p.t('Oven minimum','Minimo forno'),band?.low),guide('high',p.t('Oven maximum','Massimo forno'),band?.high)];
   const foodGuides=c.target>0?[guide('target',p.t('Current target','Obiettivo attuale'),c.target),
-    guide('early',p.t('Early alert','Preavviso HA'),c.armed && c.early_delta_c>0?c.target-c.early_delta_c:null)]:[];
+    guide('early',p.t('Early alert','Preavviso HA'),(c.armed || preparation) && c.early_delta_c>0?c.target-c.early_delta_c:null)]:[];
   const lane=(kind,id,title,refs,mini=false)=>{
     const point=reading(p,r,id);
     return cookTrendLane({kind,label:title,guides:refs.filter(g=>finite(g.value)),current:point.value,status:readingStatus(p,point),
@@ -269,14 +279,16 @@ export function dishLive(p, d, l) {
     (b?'<p>'+p.t('Alert delay','Ritardo avviso')+': '+e(b.delay)+' min &middot; '+p.t('Re-entry margin','Margine di rientro')+': '+e(delta(b.margin,p.unit))+' \u00b0'+p.unit+'</p>':'')+
     (recent && finite(c.rate) && src==='temperature'?'<p>'+p.t('Trend','Variazione')+': '+displayTemperatureDelta(c.rate,p.unit).toFixed(1)+' \u00b0'+p.unit+'/h</p>':'');
   const refs=!validSource?[]:b?bandGuides(b):foodGuides;
-  const mainValue=validSource && v.stats?foodValue(measured,p.unit):p.temp(validSource?measured:null);
-  const primary='<div class="dish-primary" data-reading="'+kind+'"><strong>'+e(readingLabel(p,kind)+(v.stats?' · '+label:''))+'</strong>'+
-    '<div class="dish-instrument">'+dishGauge(measured,ratedRange(r,src,!!b),refs,validSource && recent)+'<b>'+e(mainValue)+'</b></div>'+
+  const pendingPosition=!b && !c.outside_food && c.food_in_position===false;
+  const mainValue=pendingPosition?p.temp(null):validSource && v.stats?foodValue(measured,p.unit):p.temp(validSource?measured:null);
+  const primaryLabel=!b && c.outside_food?t('Reading out of food','Lettura fuori dalla pietanza'):readingLabel(p,kind)+(v.stats?' · '+label:'');
+  const primary='<div class="dish-primary" data-reading="'+kind+'"><strong>'+e(primaryLabel)+'</strong>'+
+    '<div class="dish-instrument">'+dishGauge(measured,ratedRange(r,src,!!b),refs,validSource && recent && c.food_in_position!==false)+'<b>'+e(mainValue)+'</b></div>'+
     (validSource?'<small>'+e(readingStatus(p,v))+'</small>':'')+(validSource && v.stats?'<div data-food-coverage>'+e(foodCoverage(v.stats,p.unit,t))+'</div>':'')+'</div>';
   const metric=(label,value)=>'<div><dt>'+e(label)+'</dt><dd>'+e(value)+'</dd></div>';
   let metrics=b?metric(t('Oven range','Intervallo forno'),range(p,b)):metric(t('HA target','Obiettivo HA'),c.target>0?p.temp(c.target):'\u2014');
   if(!b && haEarly(p) && finite(c.early_delta_c) && c.target>0)
-    metrics+=metric(t('HA early alert','Preavviso HA'),c.armed && c.early_delta_c>0?p.temp(c.target-c.early_delta_c):t('Off','Disattivato'));
+    metrics+=metric(t('HA early alert','Preavviso HA'),(c.armed || preparation) && c.early_delta_c>0?p.temp(c.target-c.early_delta_c):t('Off','Disattivato'));
   if(l.battery_entity && finite(c.battery) && c.battery>=0 && c.battery<=100)
     metrics+=metric(t('Probe battery','Batteria sonda'),c.battery+'%'+(c.battery_suspect===true?t(' (suspect)',' (dato sospetto)'):''));
   if(l.target_entity && finite(c.device_target))
@@ -297,14 +309,18 @@ export function dishLive(p, d, l) {
 export function dishRow(p, d, l) {
   const c=d.channels[l.id], r={d,l,c}, attrs=idAttrs(r);
   if (!hasDish(d,c)) return '';
+  const group=groupOf(p,r), preparation=preparationOf(p,r);
   const command=(action,glyph,label,short)=>'<button type="button" data-cook-action="'+action+'" title="'+e(label)+'" aria-label="'+e(label)+'"'+attrs+'>'+icon(glyph)+' '+e(short)+'</button>';
   return '<article class="cook-dish"'+attrs+'><div class="dish-grid"><div class="dish-head">'+figure(r)+'<div class="dish-title"><h3>'+e(c.name)+'</h3><small class="dish-assignment">'+e(eventName(d,c))+' &middot; '+e(assignment(p,r))+'</small></div></div>'+
-    dishLive(p,d,l)+'<div class="dish-ops">'+badgeButton('edit','pencil-outline',p.t('Edit dish','Modifica pietanza'),attrs)+
-    badgeButton('extend','clock-plus-outline',p.t('Extend deadline','Prolunga scadenza'),attrs)+
-    (!c.band && !c.rest?command('rest','timer-outline',p.t('Removed from heat: start rest','Tolto dal calore: avvia riposo'),p.t('Off heat','Tolto dal calore')):'')+
+    dishLive(p,d,l)+'<div class="dish-ops">'+(!group?badgeButton('edit','pencil-outline',p.t('Edit dish','Modifica pietanza'),attrs):'')+
+    (!c.band && p.data.capabilities?.cross_device_cooks?command('position',c.outside_food?'thermometer-plus':'thermometer-minus',
+      c.outside_food?p.t('Probe back in the food','Sonda reinserita'):p.t('Probe out of the food','Sonda sfilata'),
+      c.outside_food?p.t('Back in food','Reinserita'):p.t('Out of food','Sfilata')):'')+
+    (!preparation?badgeButton('extend','clock-plus-outline',p.t('Extend deadline','Prolunga scadenza'),attrs):'')+
+    (!preparation && !c.band && !c.rest?command('rest','timer-outline',p.t('Removed from heat: start rest','Tolto dal calore: avvia riposo'),p.t('Off heat','Tolto dal calore')):'')+
     (c.armed && c.reached && !c.band?badgeButton('snooze','alarm-snooze',p.t('Snooze reminder','Rinvia promemoria'),attrs):'')+
     (c.snooze || c.rest || (c.armed && c.reached && !c.band)?badgeButton('dismiss','bell-off-outline',p.t('Cancel reminders','Annulla promemoria'),attrs):'')+
-    badgeButton('finish-dish','check-circle-outline',p.t('Finish dish','Termina pietanza'),attrs,true)+'</div></div></article>';
+    (!preparation?badgeButton('finish-dish','check-circle-outline',c.band?p.t('Stop chamber recording','Termina monitoraggio camera'):p.t('Finish dish','Termina pietanza'),attrs,true):'')+'</div></div></article>';
 }
 
 function compareActive(p,active) {
@@ -316,10 +332,10 @@ function compareActive(p,active) {
     const oven=ovenSource(p,r),band=c.band || c.chamber_band,food=c.food_sensor || foods(p,r)[0]?.id;
     const core=!c.band && food?track(food,c.target>0?[
       {id:'target',label:t('Target','Obiettivo'),value:c.target},
-      {id:'early',label:t('Early alert','Preavviso HA'),value:c.armed && c.early_delta_c>0?c.target-c.early_delta_c:null}
+      {id:'early',label:t('Early alert','Preavviso HA'),value:(c.armed || preparationOf(p,r)) && c.early_delta_c>0?c.target-c.early_delta_c:null}
     ]:[]):null;
     // A wired external probe represents the oven only when assigned that role.
-    const chamber=oven && (c.band?c.band.source===oven:oven==='ambient')?track(oven,band?.source===oven?[
+    const chamber=oven && (c.band?c.band.source===oven:oven==='ambient' && !groupOf(p,r))?track(oven,band?.source===oven?[
       {id:'low',label:t('Oven minimum','Minimo forno'),value:band.low},
       {id:'high',label:t('Oven maximum','Massimo forno'),value:band.high}
     ]:[]):null;
@@ -330,20 +346,25 @@ function compareActive(p,active) {
 
 function overview(p) {
   const all=probes(p), active=all.filter(r=>hasDish(r.d,r.c)), free=all.filter(r=>!hasDish(r.d,r.c));
+  const groups=liveGroups(p), standalone=active.filter(r=>!groupOf(p,r));
+  const dishCount=standalone.length+groups.reduce((sum,g)=>sum+
+    (g.dishes?Object.values(g.dishes).filter(d=>d.ended==null).length:membersOf(p,g).length),0);
   const pools=[true,false].map(online=>{
     const rows=free.filter(r=>available(p,r)===online);
     return '<div><b>'+ (online?p.t('Free and online','Libere e online'):p.t('Offline / no recent reading','Offline / senza lettura recente'))+' ('+rows.length+')</b><ul class="probe-pool">'+rows.map(r=>'<li'+idAttrs(r)+'>'+figure(r)+'<span><b>'+e(probeName(p,r))+'</b><small>'+e(r.d.alias)+'</small></span>'+groupedReadings(p,r)+'</li>').join('')+'</ul></div>';
   }).join('');
-  const events=(p.data.devices||[]).filter(d=>d.cook).map(d=>{
+  const events=(p.data.devices||[]).filter(d=>d.cook && !groups.some(g=>g.members.some(m=>m.session===session(d)))).map(d=>{
     const dishes=active.filter(r=>r.d===d), names=[...new Set(dishes.map(r=>eventName(d,r.c)))];
     if (!names.length) names.push(d.cook.name);
     const attrs=' data-device="'+e(d.id)+'" data-session="'+e(session(d) ?? '')+'"';
     return '<div class="cohort"><div class="dish-ops"><b>'+e(d.alias)+'</b>'+names.map(name=>badgeButton('add','plus',p.t('Add dish','Aggiungi pietanza')+': '+name,attrs+' data-event="'+e(name)+'"',true)).join('')+badgeButton('finish','stop-circle-outline',p.t('Finish all on this thermometer','Termina tutte su questo termometro'),attrs,true)+'</div></div>';
   }).join('');
-  return '<section class="cook-home"><div class="cook-heading"><h2>'+p.t('Active dishes','Pietanze in corso')+' <small>('+active.length+')</small></h2><button class="primary" data-cook-action="new">'+icon('plus')+' '+p.t('New cook','Nuova cottura')+'</button></div>'+
+  return '<section class="cook-home"><div class="cook-heading"><h2>'+p.t('Active dishes','Pietanze in corso')+' <small>('+dishCount+')</small></h2><div class="row"><button class="primary" data-cook-action="new">'+icon('plus')+' '+p.t('New cook','Nuova cottura')+'</button>'+
+    (p.data.capabilities?.cross_device_cooks?'<button data-group-action="start">'+icon('thermometer-probe')+' '+p.t('Multi-probe cook','Cottura multisonda')+'</button>':'')+'</div></div>'+
+    groups.map(g=>renderGroup(p,g,membersOf(p,g))).join('')+
     (events?'<div class="cook-cohorts">'+events+'</div>':'')+
-    (active.length?'<div class="cook-list" style="--dish-cols:'+Math.min(4,active.length<=2?active.length:Math.ceil(active.length/2))+'">'+active.map(r=>dishRow(p,r.d,r.l)).join('')+'</div>':'<p class="muted">'+p.t('No dishes cooking.','Nessuna pietanza in cottura.')+'</p>')+
-    (active.length?'<section class="cook-compare">'+compareActive(p,active)+'</section>':'')+
+    (standalone.length?'<div class="cook-list" style="--dish-cols:'+Math.min(4,standalone.length<=2?standalone.length:Math.ceil(standalone.length/2))+'">'+standalone.map(r=>dishRow(p,r.d,r.l)).join('')+'</div>':!groups.length?'<p class="muted">'+p.t('No dishes cooking.','Nessuna pietanza in cottura.')+'</p>':'')+
+    (standalone.length?'<section class="cook-compare">'+compareActive(p,standalone)+'</section>':'')+
     (free.length?'<section class="probe-availability"><h3>'+p.t('Unassigned probes','Sonde non assegnate')+'</h3>'+pools+'</section>':'')+'</section>';
 }
 
@@ -427,6 +448,7 @@ export function openCookingDraft(p, seed={}) {
 }
 
 export function renderCooking(p) {
+  if(p.groupDraft)return renderGroupForm(p,p.groupDraft);
   if (p.data.devices?.length || p.data.capabilities || p.data.history?.length) {
     let seed;
     try {
@@ -442,6 +464,223 @@ export function renderCooking(p) {
   return p.cookingDraft ? renderForm(p,p.cookingDraft) : overview(p);
 }
 const field = (label,control) => '<label class="field">'+e(label)+control+'</label>';
+
+function renderGroup(p,g,rows) {
+  const t=p.t.bind(p), phase=g.phases.at(-1), btn=(key,label,glyph)=>'<button data-group="'+e(g.id)+
+    '" data-group-action="'+key+'">'+icon(glyph)+' '+e(label)+'</button>';
+  const tasks=Object.entries(g.tasks).map(([kind,task])=>{
+    const name=kind==='check'?task.message:t('Stop recording','Termina rilevazioni');
+    return '<div class="row"><small>'+e(date(p,task.at)+' · '+name)+'</small>'+
+      '<button data-group="'+e(g.id)+'" data-group-action="cancel-'+kind+'" title="'+e(t('Cancel timer','Annulla timer'))+
+      '" aria-label="'+e(t('Cancel timer','Annulla timer'))+'">'+icon('close')+'</button></div>';
+  }).join('');
+  const chamber=g.members.find(m=>m.role==='chamber' && m.stale_since!=null && rows.some(r=>sameProbe(r,m)));
+  const oven=g.dishes?rows.find(r=>r.c.band && g.members.some(m=>m.role==='chamber' && sameProbe(r,m))):null;
+  const chamberStatus=oven?reading(p,oven,oven.c.band.source):null;
+  const cards=list=>'<div class="cook-list" style="--dish-cols:'+Math.max(1,Math.min(4,list.length<=2?list.length:Math.ceil(list.length/2)))+'">'+
+    list.map(r=>dishRow(p,r.d,r.l)).join('')+'</div>';
+  const preparations=g.dishes?Object.entries(g.dishes).map(([id,dish])=>{
+    if(dish.ended!=null)return '<div class="row"><strong>'+e(dish.name)+'</strong><small>'+
+      e(t('Finished','Terminata')+' · '+date(p,dish.ended))+'</small></div>';
+    const assigned=rows.filter(r=>preparationOf(p,r)===id), rule=phase.dishes?.[id];
+    const status=dish.status==='waiting'?t('Check readings','Letture da verificare'):
+      dish.status==='reached'?t('Target detected on all assigned probes','Obiettivo rilevato su tutte le sonde'):
+      dish.status==='confirming'?t('Confirming target','Verifica obiettivo'):t('Monitoring','Monitoraggio');
+    return '<section class="cook-preparation" data-preparation-card="'+e(id)+'"><div class="cook-heading"><div><h3>'+e(dish.name)+'</h3>'+
+      '<small role="status">'+e(status+' · '+dish.fresh_count+'/'+dish.probe_count+' '+t('current probes','sonde aggiornate'))+'</small></div>'+
+      '<div class="row">'+(finite(dish.minimum)?'<span>'+e(t('Lowest','Minima')+' '+p.temp(dish.minimum))+'</span>':'')+
+      (rule?'<span>'+e(t('Target','Obiettivo')+' '+p.temp(rule.target))+'</span>':'')+
+      '<button data-group="'+e(g.id)+'" data-group-action="finish-preparation" data-preparation="'+e(id)+'">'+
+      icon('check-circle-outline')+' '+e(t('Finish dish','Termina pietanza'))+'</button></div></div>'+cards(assigned)+'</section>';
+  }).join('')+cards(rows.filter(r=>!preparationOf(p,r))):cards(rows);
+  return '<section class="cook-cohort" data-cook-group="'+e(g.id)+'"><div class="cook-heading"><div><h2>'+e(g.name)+
+    '</h2><small>'+e(phase.name+' · '+elapsed(g.started))+'</small></div><div class="row">'+
+    btn('phase',t('Change phase','Cambia fase'),'swap-horizontal')+btn('check',t('Reminder','Promemoria'),'bell-plus-outline')+
+    btn('finish-timer',t('Stop in…','Termina tra…'),'timer-outline')+
+    btn('finish',t('Finish cook','Termina cottura'),'stop-circle-outline')+'</div></div>'+
+    (oven?'<p class="row"><strong>'+e(t('Shared chamber','Camera condivisa'))+'</strong><span>'+
+      e((chamberStatus.fresh?p.temp(chamberStatus.value):readingStatus(p,chamberStatus))+' · '+range(p,oven.c.band))+'</span></p>':'')+
+    (chamber?'<p role="status" class="dish-condition">'+icon('alert-circle-outline')+' '+e(t('Chamber probe offline','Sonda camera non aggiornata'))+'</p>':'')+
+    tasks+preparations+
+    '<section class="cook-compare" data-group-compare="'+e(g.id)+'">'+compareActive(p,rows)+'</section></section>';
+}
+
+function preparationIds(d) {
+  if(!d.aggregate)return [];
+  return d.mode==='start'?Array.from({length:Number(d.values.dish_count)||1},(_,i)=>String(i+1)):
+    Object.keys(d.group.dishes).filter(id=>d.group.dishes[id].ended==null);
+}
+
+function renderGroupForm(p,d) {
+  const t=p.t.bind(p), v=d.values;
+  const title={start:t('New multi-probe cook','Nuova cottura multisonda'),phase:t('Change cook phase','Cambia fase della cottura'),
+    check:t('Cook reminder','Promemoria di cottura'),'finish-timer':t('Stop recording in…','Termina rilevazioni tra…')}[d.mode];
+  const make=(key,label,type='text',attrs='')=>field(label,'<input name="'+key+'" type="'+type+'" '+attrs+' value="'+e(v[key])+'">');
+  const num=(key,label,attrs='')=>make(key,label,'number','step="any" '+attrs);
+  const select=(key,label,choices)=>field(label,'<select name="'+key+'">'+choices.map(([value,name])=>'<option value="'+e(value)+'" '+
+    (v[key]===value?'selected':'')+'>'+e(name)+'</option>').join('')+'</select>');
+  const timer=['check','finish-timer'].includes(d.mode);
+  let html='';
+  if(timer) {
+    html=num('minutes',t('Minutes from now','Minuti da adesso'),'required min="1" max="1440"')+
+      (d.mode==='check'?make('message',t('Reminder text','Testo del promemoria'),'text','required maxlength="160"'):'');
+  } else {
+    const ids=preparationIds(d);
+    const dishLabel=id=>v['dish_name'+id] || d.group?.dishes?.[id]?.name || t('Dish','Pietanza')+' '+id;
+    const configureDishes=d.aggregate && d.mode==='start'?'<fieldset><legend>'+t('Dishes','Pietanze')+'</legend>'+
+      select('dish_count',t('Number of dishes','Numero di pietanze'),['1','2','3','4','5','6','7','8'].map(n=>[n,n]))+
+      ids.map(id=>make('dish_name'+id,t('Dish','Pietanza')+' '+id,'text','required maxlength="100"')).join('')+'</fieldset>':'';
+    if(d.mode==='start') html=make('name',t('Cook name','Nome della cottura'),'text','required maxlength="100"')+
+      configureDishes+'<fieldset><legend>'+t('Probe assignments','Assegnazione sonde')+'</legend>'+
+      d.rows.map((r,i)=>{
+        const role=v['role'+i]||'', sources=foods(p,r).filter(s=>reading(p,r,s.id).fresh);
+        const choices=[['',t('Unassigned','Non assegnata')]];
+        if(sources.length) choices.push(...(d.aggregate?ids.map(id=>['dish:'+id,dishLabel(id)]):
+          [['reference',t('Food reference (alerts)','Riferimento carne (avvisi)')],['food',t('Additional food reading','Altra lettura carne')]]));
+        if(ovenReady(p,r))choices.push(['chamber',t('Cooking chamber','Camera di cottura')]);
+        const points=sources.map(s=>[s.id,pointName(p,s.id)]);
+        if(policiesOn(p,r))for(const id of foodPolicies)if(reading(p,r,id).fresh)points.push([id,policyText(p,id)]);
+        return '<div class="group-probe-row"><strong>'+e(assignment(p,r))+'</strong>'+select('role'+i,t('Role','Ruolo'),choices)+
+          (role?make('label'+i,t('Probe label (optional)','Nome sonda (facoltativo)'),'text','maxlength="100"'):'')+
+          ((['food','reference'].includes(role) || role.startsWith('dish:')) && points.length?select('source'+i,t('Food reading','Lettura della pietanza'),points):'')+'</div>';
+      }).join('')+'</fieldset>';
+    const camera=d.mode==='phase'?d.camera:d.rows.some((_,i)=>v['role'+i]==='chamber');
+    const unit=' (\u00b0'+d.unit+')';
+    const alertFields=id=>'<div class="row">'+
+      num('target'+id,t('Food target','Obiettivo al cuore')+unit,'required')+num('early'+id,t('Early alert at','Preavviso a')+unit)+'</div>'+
+      (id?'<label><input type="checkbox" name="probe_alerts'+e(id)+'" '+((v['probe_alerts'+id]??d.mode==='start')?'checked':'')+
+        '>'+t('Also alert for individual probes','Avvisa anche per le singole sonde')+'</label>':'')+
+      '<details><summary>'+t('Alert text','Testo degli avvisi')+'</summary>'+
+      make('early_message'+id,t('At early alert','Al preavviso'),'text','maxlength="160"')+
+      make('target_message'+id,t('At target','All’obiettivo'),'text','maxlength="160"')+'</details>';
+    html+='<fieldset><legend>'+t('Phase and alerts','Fase e avvisi')+'</legend>'+
+      make('phase',t('Phase name','Nome fase'),'text','required maxlength="100"')+(d.aggregate?'':alertFields(''))+'</fieldset>'+
+      ids.map(id=>'<fieldset><legend data-dish-label="'+e(id)+'">'+e(dishLabel(id))+'</legend>'+alertFields(id)+'</fieldset>').join('');
+    if(camera)html+='<fieldset><legend>'+t('Cooking chamber','Camera di cottura')+'</legend>'+
+      select('band_mode',t('Chamber limits','Limiti camera'),[['target',t('Target ± tolerance','Obiettivo ± tolleranza')],['range',t('Min / max','Min / max')]])+
+      '<div class="row">'+(v.band_mode==='range'?
+        num('low',t('Minimum','Minimo')+unit,'required')+num('high',t('Maximum','Massimo')+unit,'required'):
+        num('oven',t('Target','Obiettivo')+unit,'required')+num('tolerance',t('Tolerance ±','Tolleranza ±')+unit,'required min="0.1"'))+'</div>'+
+      '<div class="row">'+num('delay',t('Alert delay (min)','Ritardo avviso (min)'),'required min="0" max="60"')+
+      num('margin',t('Re-entry margin','Margine di rientro')+unit,'required min="0.1" max="'+displayTemperatureDelta(10,d.unit)+'"')+'</div></fieldset>';
+  }
+  return '<form class="cook-form group-form" data-group-form><h2>'+e(title)+'</h2>'+html+
+    (d.error?'<p class="error" role="alert">'+e(d.error)+'</p>':'')+
+    '<div class="row"><button type="button" data-group-action="close">'+t('Cancel','Annulla')+
+    '</button><button type="submit" class="primary" '+(p.groupPending?'disabled':'')+'>'+t('Save','Salva')+'</button></div></form>';
+}
+
+async function saveGroup(p,action,payload) {
+  if(p.groupPending)return;
+  p.groupPending=true;p.error='';
+  if(p.groupDraft)p.groupDraft.error='';
+  p.render(true);
+  try {p.data=await p.call(action,payload);p.groupDraft=null;}
+  catch(err){if(p.groupDraft)p.groupDraft.error=err.message||String(err);else p.error=err.message||String(err);}
+  finally{p.groupPending=false;p.render(true);}
+}
+
+function bindGroup(p,root,all) {
+  const t=p.t.bind(p), existing=g=>({group_id:g.id,expected_revision:g.revision});
+  root.querySelectorAll('[data-group-action]').forEach(button=>button.onclick=()=>{
+    if(p.groupPending)return;
+    const {groupAction:mode,group:id}=button.dataset, g=liveGroups(p).find(x=>x.id===id);
+    if(mode==='close'){p.groupDraft=null;p.render(true);return;}
+    if(mode!=='start' && !g)return;
+    if(mode==='finish'){
+      if(confirm(t('Finish this cook and archive its readings?','Terminare questa cottura e archiviare le rilevazioni?')))
+        saveGroup(p,'group_finish',existing(g));
+      return;
+    }
+    if(mode==='finish-preparation'){
+      const dishId=button.dataset.preparation, dish=g.dishes?.[dishId];
+      if(dish?.ended==null && dish && confirm(t('Finish only this dish?','Terminare solo questa pietanza?')+' '+dish.name))
+        saveGroup(p,'group_finish_dish',{...existing(g),dish_id:dishId});
+      return;
+    }
+    if(mode.startsWith('cancel-')){
+      saveGroup(p,'group_timer',{...existing(g),kind:mode.slice(7),minutes:null});return;
+    }
+    const unit=p.unit, phase=g?.phases.at(-1), band=phase?.band;
+    const aggregate=mode==='start'?p.data.capabilities?.grouped_dishes===true:!!g?.dishes;
+    const values={
+      dish_count:'1',
+      phase:phase?'':t('Cooking','Cottura'),target:absolute(phase?.target,unit),
+      early:phase?.early_delta_c?absolute(phase.target-phase.early_delta_c,unit):'',
+      early_message:phase?.early_message,target_message:phase?.target_message,
+      band_mode:band && band.mode!=='target'?'range':'target',low:absolute(band?.low??110,unit),high:absolute(band?.high??130,unit),
+      oven:absolute(band?.target??120,unit),tolerance:delta(band?.tolerance??10,unit),delay:band?.delay??5,
+      margin:delta(band?.margin??2,unit),minutes:mode==='finish-timer'?20:undefined};
+    for(const [id,rule] of Object.entries(phase?.dishes||{})){
+      values['target'+id]=absolute(rule.target,unit);
+      values['early'+id]=rule.early_delta_c?absolute(rule.target-rule.early_delta_c,unit):'';
+      values['probe_alerts'+id]=!!rule.probe_alerts;
+      for(const field of ['early_message','target_message'])values[field+id]=rule[field];
+    }
+    const camera=!!g && membersOf(p,g).some(r=>g.members.some(m=>m.role==='chamber' && sameProbe(r,m)));
+    p.groupDraft={mode,unit,group:g,aggregate,camera,expected:g&&existing(g),values,
+      rows:mode==='start'?all.filter(r=>!session(r.d) && !r.c.armed && (assignable(p,r,'core') || ovenReady(p,r))):[]};
+    p.render(true);
+  });
+  const form=root.querySelector('[data-group-form]');
+  if(!form)return;
+  const d=p.groupDraft, read=()=>{
+    d.values={...d.values,...Object.fromEntries(new FormData(form))};
+    form.querySelectorAll('input[name^=probe_alerts]').forEach(el=>{d.values[el.name]=el.checked;});
+  };
+  form.oninput=event=>{
+    read();
+    const match=/^dish_name([1-8])$/.exec(event.target.name);
+    if(match){
+      const label=event.target.value.trim()||t('Dish','Pietanza')+' '+match[1];
+      form.querySelectorAll('option[value="dish:'+match[1]+'"],[data-dish-label="'+match[1]+'"]').forEach(el=>{el.textContent=label;});
+    }
+  };
+  form.onchange=event=>{
+    read();
+    if(event.target.name==='dish_count'){
+      const allowed=new Set(preparationIds(d).map(id=>'dish:'+id));
+      d.rows.forEach((_,i)=>{if(d.values['role'+i]?.startsWith('dish:')&&!allowed.has(d.values['role'+i]))d.values['role'+i]='';});
+    }
+    if(event.target.name.startsWith('role') || ['band_mode','dish_count'].includes(event.target.name))p.render(true);
+  };
+  form.onsubmit=event=>{
+    event.preventDefault();read();
+    const v=d.values;
+    if(d.mode==='check' || d.mode==='finish-timer')return saveGroup(p,'group_timer',
+      {...d.expected,kind:d.mode==='check'?'check':'finish',minutes:Number(v.minutes),message:v.message});
+    const phase={name:v.phase}, ids=preparationIds(d);
+    const thresholds=id=>{
+      const target=round(celsiusTemperature(Number(v['target'+id]),d.unit)), early=v['early'+id];
+      const lead=!early?0:round(target-celsiusTemperature(Number(early),d.unit));
+      if(!finite(lead) || lead<0 || (early && lead===0))throw new Error(t('The early alert must be below the target.','Il preavviso deve essere sotto l’obiettivo.'));
+      return {target,early_delta_c:lead,early_message:v['early_message'+id],target_message:v['target_message'+id],
+        ...(id?{probe_alerts:!!v['probe_alerts'+id]}:{})};
+    };
+    try{
+      if(d.aggregate)phase.dishes=Object.fromEntries(ids.map(id=>[id,thresholds(id)]));
+      else Object.assign(phase,thresholds(''));
+    }catch(error){d.error=error.message;p.render(true);return;}
+    if((d.mode==='phase' && d.camera) || d.rows.some((_,i)=>v['role'+i]==='chamber')){
+      const target=round(celsiusTemperature(Number(v.oven),d.unit)),tolerance=round(celsiusTemperatureDelta(Number(v.tolerance),d.unit));
+      phase.band={...(v.band_mode==='range'?{
+        low:round(celsiusTemperature(Number(v.low),d.unit)),high:round(celsiusTemperature(Number(v.high),d.unit))
+      }:{mode:'target',target,tolerance,low:round(target-tolerance),high:round(target+tolerance)}),
+        delay:Number(v.delay),margin:round(celsiusTemperatureDelta(Number(v.margin),d.unit))};
+    }
+    if(d.mode==='phase')return saveGroup(p,'group_phase',{...d.expected,phase});
+    const members=d.rows.flatMap((r,i)=>{
+      const role=v['role'+i];if(!role)return [];
+      const name=v['label'+i]?.trim() || (role==='chamber'?t('Chamber','Camera'):probeName(p,r));
+      return [{...token(r),name,role:role.startsWith('dish:')?'food':role,
+        ...(role.startsWith('dish:')?{dish_id:role.slice(5)}:{}),
+        ...(role!=='chamber'&&v['source'+i]?{food_sensor:v['source'+i]}:{})}];
+    });
+    const dishes=d.aggregate?Object.fromEntries(ids.map(id=>[id,v['dish_name'+id]])):undefined;
+    return saveGroup(p,'group_start',{name:v.name,phase,members,...(d.aggregate?{dishes}:{})});
+  };
+}
+
 function input(d,key,type='text',attrs='') {
   return '<input data-draft="'+key+'" type="'+type+'" value="'+e(d[key])+'" '+attrs+'>';
 }
@@ -926,6 +1165,8 @@ function handle(p,el,rendered) {
   } else if(a==='rest' || a==='extend') {
     if(a==='rest' && (r.c.band || r.c.rest)) return stale();
     p.cookingDraft={mode:a,dish:r.c.name,...token(r),expected:token(r),hours:Math.min(48,Math.max(24,Math.ceil((r.c.expires-timestamp())/3600)+1))||24};
+  } else if(a==='position') {
+    return command(p,'probe_position',{...token(r),outside:!r.c.outside_food});
   } else if(a==='finish' && device?.cook) {
     const names=all.filter(x=>x.d.id===device.id && hasDish(x.d,x.c)).map(x=>x.c.name+' ('+probeName(p,x)+')');
     const label=t('Finish ALL dishes on','Terminare TUTTE le pietanze su')+' '+device.alias+'?';
@@ -990,17 +1231,18 @@ export function bindCooking(p) {
   root.querySelectorAll('[data-cook-action]').forEach(el=>{
     el.disabled=!!p.cookingPending; el.onclick=()=>handle(p,el,expected);
   });
-  const compare=root.querySelector('.cook-compare');
-  if(compare)compare.onclick=event=>{
+  root.querySelectorAll('.cook-compare').forEach(compare=>compare.onclick=event=>{
     const button=event.target.closest('button');
     if(!button || !compare.contains(button))return;
     const {compareMode:mode,compareProbe:key}=button.dataset;
     if(mode)p.compareMode=mode;
     else if(key)p.compareProbe=p.compareProbe===key?null:key;
     else return;
-    compare.innerHTML=compareActive(p,probes(p).filter(r=>hasDish(r.d,r.c)));
+    const g=liveGroups(p).find(g=>g.id===compare.dataset.groupCompare);
+    compare.innerHTML=compareActive(p,g?membersOf(p,g):probes(p).filter(r=>hasDish(r.d,r.c) && !groupOf(p,r)));
     [...compare.querySelectorAll('button')].find(b=>mode?b.dataset.compareMode===mode:b.dataset.compareProbe===key)?.focus({preventScroll:true});
-  };
+  });
+  bindGroup(p,root,rendered);
   bindDraftInputs(root,p,d,displayed);
   const advanced=root.querySelector('[data-section="stall-advanced"]');
   if(advanced) advanced.ontoggle=()=>{d.advanced=advanced.open;};

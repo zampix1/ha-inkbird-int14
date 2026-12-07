@@ -597,6 +597,8 @@ class Manager:
     def enqueue(self, notice):
         italian = state_value(self.hass, "input_select.bbq_language") == "Italiano"
         device = self.engine.data["devices"][notice["device_id"]]
+        if action_message := self.engine.group_message(notice):
+            notice["action_message"] = action_message
         subject = self.engine.notice_subject(notice["device_id"], notice["channel"])
         notice["subject"] = subject
         notice["disambiguate"] = (
@@ -652,6 +654,7 @@ class Manager:
                 # The output may have waited while another announcement was playing.
                 if (
                     not self.engine.food_notice_in_range(event)
+                    or not self.engine.group_notice_current(event, self.readings, time.time())
                     or (
                         event["kind"] == "early"
                         and not self.engine.early_deliverable(
@@ -705,6 +708,35 @@ class Manager:
                 raise ValueError("Cook Control is not ready; check the Home Assistant log")
             key = payload.get("device_id")
             now = time.time()
+            if action in {"group_start", "group_phase", "group_timer", "group_finish", "group_finish_dish", "probe_position"}:
+                if action == "group_start":
+                    self.engine.start_group(payload, now, self.check_dish_readings)
+                elif action == "probe_position":
+                    channel = payload.get("channel")
+                    device = self.engine.data["devices"].get(key, {})
+                    config = device.get("channels", {}).get(channel)
+                    if not config or payload.get("expected_session") != device["session"] or payload.get("expected_generation") != config["generation"]:
+                        raise ValueError("This probe has changed; refresh before retrying")
+                    self.engine.mark_probe_position(key, channel, payload.get("outside"), now)
+                else:
+                    group = self.engine.checked_group(payload)
+                    if action == "group_phase":
+                        self.engine.change_group_phase(group, payload, now, self.check_dish_readings)
+                    elif action == "group_timer":
+                        self.engine.schedule_group_task(group, payload, now)
+                    elif action == "group_finish_dish":
+                        self.engine.finish_preparation(group, payload.get("dish_id"), now)
+                    else:
+                        self.engine.finish_group(group, now)
+                await self.save()
+                for sid in list(self.engine.histories):
+                    if self.engine.data["index"][sid]["ended"] is not None:
+                        self.engine.histories.pop(sid)
+                        self.archive_versions.pop(sid, None)
+                self.read()
+                self.publish()
+                self.pump()
+                return self.snapshot()
             if action == "snapshot":
                 self.read()
                 return self.snapshot()
@@ -735,6 +767,8 @@ class Manager:
                     raise ValueError("Unknown notification")
                 if event["kind"] in CHAMBER_KINDS | BAND_KINDS and not self.chamber_deliverable(event, now):
                     raise ValueError("The chamber alert is no longer current")
+                if not self.engine.group_notice_current(event, self.read(), now):
+                    raise ValueError("The chamber probe is no longer offline")
                 selected = {
                     key
                     for key, output in event["outputs"].items()
@@ -769,6 +803,9 @@ class Manager:
             if action == "start" and "settings" in payload:
                 # A start with per-dish settings must identify a probe; plain start is recording-only.
                 action = "start_dish"
+            group = self.engine.group_for_device(self.engine.data["devices"][key])
+            if group and action in {"start", "start_dish", "finish"}:
+                raise ValueError("Use the multi-probe cook controls for this thermometer")
             if action == "test":
                 device = self.engine.data["devices"][key]
                 if not device["layout"]:
@@ -801,6 +838,9 @@ class Manager:
                 ):
                     raise ValueError("This dish has changed; refresh before retrying")
                 if action == "finish_dish":
+                    if group and any(m.get("dish_id") and (m["device_id"], m["channel"], m["session"], m["started"]) ==
+                                     (key, channel, device["session"], config.get("started")) for m in group["members"]):
+                        raise ValueError("Use the preparation finish control")
                     self.engine.close_dish(key, channel, now)
                 elif action == "extend":
                     hours = number(payload.get("hours", 24))
@@ -816,6 +856,10 @@ class Manager:
                     self.engine.event(key, now, "extended", channel=channel, expires=deadline)
                 else:
                     settings = payload.get("settings", {})
+                    if group and action == "configure" and isinstance(settings, dict) and {
+                        "name", "target", "armed", "early_delta_c", "food_sensor", "band", "chamber_band"
+                    } & settings.keys():
+                        raise ValueError("Use the multi-probe cook phase controls to change these settings")
                     self.check_dish_readings(
                         device,
                         channel,
@@ -939,6 +983,12 @@ async def async_setup(hass, _config):
 
     for action in (
         "configure",
+        "group_start",
+        "group_phase",
+        "group_timer",
+        "group_finish",
+        "group_finish_dish",
+        "probe_position",
         "start",
         "finish",
         "start_dish",
