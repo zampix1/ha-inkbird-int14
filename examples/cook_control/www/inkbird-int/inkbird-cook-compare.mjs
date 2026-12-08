@@ -1,4 +1,4 @@
-import {escape as e, displayTemperature} from './inkbird-cook-session.mjs?v=1.4.1';
+import {escape as e, displayTemperature} from './inkbird-cook-session.mjs?v=1.5.0';
 
 const colors=['#d27549','#128e99','#9972c4','#b59327','#39885b','#c26588','#527ebc','#727e89'];
 const finite=Number.isFinite;

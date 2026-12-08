@@ -1,6 +1,6 @@
 # Changelog
 
-## Cook Control - unreleased
+## Cook Control 1.5.0 - multi-probe cooks and shared chamber
 
 - One cook can group multiple dishes across thermometers, with separate food
   curves, one optional shared chamber probe and a common timeline. Finishing
@@ -16,6 +16,10 @@
   out-of-food readings are not plotted or used as food measurements.
 - Announcements use the dish or phase name instead of reading out the full
   archive title. Existing archives and the single-probe workflow are retained.
+- This standalone ZIP includes both the dashboard and the backend. Back up
+  Cook Control, finish any active cooks before upgrading, restart HA Core, and
+  update the existing resource URL to `?v=1.5.0`. The INT and IHT drivers
+  are not included or updated.
 
 ## Cook Control 1.4.1 - live cooking grid and oven status
 

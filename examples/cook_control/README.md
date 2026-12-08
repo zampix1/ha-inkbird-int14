@@ -1,8 +1,8 @@
 # Inkbird Cook Control
 
-[Cook Control 1.4.1 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
+[Cook Control 1.5.0 ZIP](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.5.0/inkbird-cook-control-1.5.0.zip) · [Guida in italiano](README.it.md) · [Validation history](VALIDATION.md)
 
-The installation steps are for **Cook Control 1.4.1**. The ZIP includes the dashboard and the Cook Control backend, not the INT or IHT drivers.
+The installation steps are for **Cook Control 1.5.0**. The ZIP includes the dashboard and the Cook Control backend, not the INT or IHT drivers.
 
 Cook Control is an optional Home Assistant dashboard and backend for supported
 Inkbird thermometers. Start with working thermometer
@@ -24,7 +24,7 @@ HA alerts and physical alarm settings are separate. Changing an HA target does
 not program the thermometer or its buzzer. A deliberate calibration or connection
 change on the device page can affect the readings available to HA.
 
-## Multi-probe cooks (development builds)
+## Multi-probe cooks
 
 **Multi-probe cook** groups two to eight probes, even on different thermometers.
 Assign each food probe to a dish and optionally choose one shared chamber probe.
@@ -54,14 +54,14 @@ temperature alone is not proof of a fault.
 
 The archive displays one timeline for the group, with phase markers and separate
 traces. The individual device recordings and downloads remain accessible; legacy
-archives are not merged or rewritten. This workflow needs the matching development
-backend and frontend; it is not in the published 1.4.1 ZIP linked above.
+archives are not merged or rewritten. Use the backend and frontend from the
+same 1.5.0 ZIP.
 
 ## Which reading do I use?
 
 **If you installed the 1.4.0 ZIP**, the oven-only form asks for a **Reading source**. **Ambient sensor** means the exposed head of the selected wireless probe. **Dedicated probe** means the primary reading of the probe you already selected; it does not select a second probe. Use that option with an IHT-2PB **external wired** probe placed in the oven. Do not use a wireless food tip to measure oven air.
 
-**In 1.4.1**, open **New cook** or edit a dish. Choose the assigned probe, then answer **What are you monitoring?** when the probe supports both roles:
+**From 1.4.1 onward**, open **New cook** or edit a dish. Choose the assigned probe, then answer **What are you monitoring?** when the probe supports both roles:
 
 | What you want to monitor | What to select |
 | --- | --- |
@@ -186,7 +186,7 @@ to expose the dashboard. Existing HA service/helper permissions still apply.
 ## Install or upgrade
 
 1. Download the **ZIP asset**, not GitHub's source-code archive, from the
-   [Cook Control 1.4.1 release](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.1).
+   [Cook Control 1.5.0 release](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.5.0).
    Extract it outside the HA configuration directory. It contains the Cook
    backend, YAML package, web modules and dashboard definition, not the drivers.
 2. **Upgrading?** Finish active cooks or plan for the interruption. Make a
@@ -204,7 +204,7 @@ to expose the dashboard. Existing HA service/helper permissions still apply.
    backend and package. Refreshing a browser alone does not load Python changes.
    In the dashboard resources, add one **JavaScript module** with this URL.
    On upgrade, edit the existing Cook Control resource instead of adding another:
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1`.
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.5.0`.
 5. Use the supplied [dashboard.yaml](dashboard.yaml) as the raw configuration
    of a **dedicated Cook Control dashboard** (in the ZIP: `cook-control/dashboard.yaml`).
    Its strategy is `custom:inkbird-cook-control`. Reload the browser or Companion app.

@@ -19,7 +19,7 @@ const selector=k=>'[data-draft="'+k+'"]', act=k=>'[data-cook-action="'+k+'"]';
 const report={negative:bundle.negative,models:Object.keys(bundle.models),fixtureHashes,cases:[],failures:[],observations:[],external:[],writes:[],mockStarts:0,captures:[]};
 
 async function install(data){
-  await import('/inkbird-int-cook-control.js?v=1.4.1');
+  await import('/inkbird-int-cook-control.js?v=1.5.0');
   Date.now=()=>data.now*1000;
   const url=location.href;
   const stat=(state,attributes={})=>({state,attributes});

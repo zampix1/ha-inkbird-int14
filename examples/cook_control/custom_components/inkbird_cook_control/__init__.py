@@ -715,7 +715,11 @@ class Manager:
                     channel = payload.get("channel")
                     device = self.engine.data["devices"].get(key, {})
                     config = device.get("channels", {}).get(channel)
-                    if not config or payload.get("expected_session") != device["session"] or payload.get("expected_generation") != config["generation"]:
+                    if (
+                        not config
+                        or payload.get("expected_session") != device["session"]
+                        or payload.get("expected_generation") != config["generation"]
+                    ):
                         raise ValueError("This probe has changed; refresh before retrying")
                     self.engine.mark_probe_position(key, channel, payload.get("outside"), now)
                 else:
@@ -838,8 +842,12 @@ class Manager:
                 ):
                     raise ValueError("This dish has changed; refresh before retrying")
                 if action == "finish_dish":
-                    if group and any(m.get("dish_id") and (m["device_id"], m["channel"], m["session"], m["started"]) ==
-                                     (key, channel, device["session"], config.get("started")) for m in group["members"]):
+                    if group and any(
+                        m.get("dish_id")
+                        and (m["device_id"], m["channel"], m["session"], m["started"])
+                        == (key, channel, device["session"], config.get("started"))
+                        for m in group["members"]
+                    ):
                         raise ValueError("Use the preparation finish control")
                     self.engine.close_dish(key, channel, now)
                 elif action == "extend":
@@ -856,9 +864,12 @@ class Manager:
                     self.engine.event(key, now, "extended", channel=channel, expires=deadline)
                 else:
                     settings = payload.get("settings", {})
-                    if group and action == "configure" and isinstance(settings, dict) and {
-                        "name", "target", "armed", "early_delta_c", "food_sensor", "band", "chamber_band"
-                    } & settings.keys():
+                    if (
+                        group
+                        and action == "configure"
+                        and isinstance(settings, dict)
+                        and {"name", "target", "armed", "early_delta_c", "food_sensor", "band", "chamber_band"} & settings.keys()
+                    ):
                         raise ValueError("Use the multi-probe cook phase controls to change these settings")
                     self.check_dish_readings(
                         device,

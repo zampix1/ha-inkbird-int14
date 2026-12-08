@@ -1,8 +1,8 @@
 # Inkbird Cook Control
 
-[ZIP Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
+[ZIP Cook Control 1.5.0](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.5.0/inkbird-cook-control-1.5.0.zip) · [English guide](README.md) · [Registro delle verifiche](VALIDATION.md)
 
-Le istruzioni di installazione riguardano **Cook Control 1.4.1**. Lo ZIP contiene la dashboard e il backend Cook Control, non i driver INT o IHT.
+Le istruzioni di installazione riguardano **Cook Control 1.5.0**. Lo ZIP contiene la dashboard e il backend Cook Control, non i driver INT o IHT.
 
 Cook Control aggiunge a Home Assistant una plancia e un backend facoltativi per
 i termometri Inkbird supportati. Prima verifica che il termometro
@@ -24,7 +24,7 @@ Gli avvisi HA e gli allarmi fisici sono distinti. Cambiare l'obiettivo della
 cottura non programma il termometro o il suo cicalino. Una modifica esplicita di
 calibrazione o connessione può invece influire sulle letture usate da HA.
 
-## Cotture multisonda (versione di sviluppo)
+## Cotture multisonda
 
 **Cottura multisonda** raggruppa da due a otto sonde, anche su termometri diversi.
 Assegna ogni sonda carne a una pietanza e, se serve, scegli una camera condivisa.
@@ -56,14 +56,13 @@ temperatura da solo non viene classificato come guasto.
 
 Lo storico mostra una sola cottura, con le fasi e tutte le curve. Il dettaglio
 e l'esportazione per termometro restano accessibili; gli archivi precedenti non
-vengono uniti o riscritti. Servono dashboard e backend di sviluppo corrispondenti:
-il pacchetto 1.4.1 pubblicato sopra non comprende queste funzioni.
+vengono uniti o riscritti. Usa dashboard e backend dallo stesso ZIP della 1.5.0.
 
 ## Quale lettura usare?
 
 **Se hai installato lo ZIP 1.4.0**, la scheda per il solo forno chiede la **Sorgente lettura**. **Sensore ambiente** è la testa esposta della sonda wireless selezionata. **Sonda dedicata** usa invece la lettura principale della sonda che hai già scelto: non seleziona una seconda sonda. Usa questa opzione con una **sonda esterna cablata** dell’IHT-2PB posizionata nel forno. Non usare la punta di una sonda wireless per misurare l’aria.
 
-**Nella 1.4.1**, apri **Nuova cottura** o modifica una pietanza. Scegli la sonda assegnata; se può svolgere entrambi i ruoli, la domanda è **Cosa vuoi monitorare?**
+**Dalla 1.4.1**, apri **Nuova cottura** o modifica una pietanza. Scegli la sonda assegnata; se può svolgere entrambi i ruoli, la domanda è **Cosa vuoi monitorare?**
 
 | Cosa ti interessa | Cosa scegliere |
 | --- | --- |
@@ -191,7 +190,7 @@ validi i permessi esistenti.
 ## Installazione e aggiornamento
 
 1. Scarica **lo ZIP del pacchetto**, non l'archivio del codice sorgente, dalla
-   [release Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.4.1).
+   [release Cook Control 1.5.0](https://github.com/zampix1/ha-inkbird-int14/releases/tag/cook-control-v1.5.0).
    Estrailo fuori dalla cartella di configurazione di HA. Contiene backend Cook,
    package YAML, moduli web e definizione della plancia, non i driver.
 2. **Stai aggiornando?** Termina le cotture attive o pianifica l'interruzione.
@@ -210,7 +209,7 @@ validi i permessi esistenti.
    e package. Ricaricare il browser non carica le modifiche Python. Nelle risorse
    della plancia aggiungi un solo **modulo JavaScript** con questo URL. Se stai
    aggiornando, modifica la risorsa Cook Control esistente, senza duplicarla:
-   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.4.1`.
+   `/local/inkbird-int/inkbird-int-cook-control.js?v=1.5.0`.
 5. Usa il file [dashboard.yaml](dashboard.yaml) come configurazione grezza di
    una **plancia dedicata a Cook Control** (nello ZIP: `cook-control/dashboard.yaml`).
    La strategia è `custom:inkbird-cook-control`. Ricarica il browser o l'app Companion.

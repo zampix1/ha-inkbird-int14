@@ -1,8 +1,8 @@
-import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,historyTracks,pointLabel,foodPolicies,foodValue,archiveFoodLabel,archiveFoodStats,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.4.1';
-import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.4.1';
-import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.4.1';
-import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.4.1';
-import {groupedHistory} from './inkbird-cook-session.mjs?v=1.4.1';
+import {escape as e, selectedDevice, formatTemperature as temp,displayTemperature,celsiusTemperature,displayTemperatureDelta,celsiusTemperatureDelta,historyTracks,pointLabel,foodPolicies,foodValue,archiveFoodLabel,archiveFoodStats,archiveMatches,historyDrafts,historyChunks,writeHistory} from './inkbird-cook-session.mjs?v=1.5.0';
+import {cookingStyle, renderCooking, openCookingDraft, bindCooking, dishRow, dishLive, alarmFields} from './inkbird-cooking.mjs?v=1.5.0';
+import {physicalRows,prealarmChoices,prealarmControl,prealarmReady,writePrealarm,testsView} from './inkbird-cook-equipment.mjs?v=1.5.0';
+import {renderPresets,bindPresets} from './inkbird-cook-presets.mjs?v=1.5.0';
+import {groupedHistory} from './inkbird-cook-session.mjs?v=1.5.0';
 
 const style = `
 :host{display:block;color:var(--primary-text-color);font:14px system-ui;letter-spacing:0;max-width:1400px;margin:0 auto;padding:12px 20px 28px}

@@ -1,6 +1,6 @@
 # Cook Control Validation
 
-## Multi-probe cooks and independent dishes (development build)
+## Cook Control 1.5.0 - multi-probe cooks and independent dishes
 
 - **Engine and HA adapter, offline:** 413 Cook Control tests passed. The
   shared-chamber fixture covers two separately finished dishes on the same
@@ -16,13 +16,14 @@
   archive graph, and the unchanged single-probe flows. Multi-probe controls
   were checked at 1180, 390 and 320 px. Simulated notification services
   establish message content and routing, not audible playback.
-- **Private installation:** on 2026-12-07, after one Core restart, the
+- **Private development installation:** on 2026-12-07, after one Core restart, the
   updated backend reported grouped preparations and the served frontend
   files matched the deployment. Cook Control settings, personal presets,
   the archive index and stored archive bytes matched the pre-update
   snapshot. No live threshold crossing, test announcement or device
   command was attempted; unavailable physical controls were not reread.
-  The published 1.4.1 ZIP does not contain this development workflow.
+  This was a private development build, not a live installation of the public
+  1.5.0 ZIP.
 
 ## Cook Control 1.4.1
 

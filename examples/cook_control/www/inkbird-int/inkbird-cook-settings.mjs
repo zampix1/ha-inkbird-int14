@@ -1,4 +1,4 @@
-import {escape as e} from './inkbird-cook-session.mjs?v=1.4.1';
+import {escape as e} from './inkbird-cook-session.mjs?v=1.5.0';
 
 const language='input_select.bbq_language', speaker='input_select.bbq_tts_speaker',
   group='input_text.bbq_alexa_group_targets', mobile='input_text.bbq_notify_service',

@@ -1,4 +1,4 @@
-import {escape as e} from './inkbird-cook-session.mjs?v=1.4.1';
+import {escape as e} from './inkbird-cook-session.mjs?v=1.5.0';
 
 // Layout roles, unlike entity IDs and cook names, survive an HA entity rename.
 const tags=[

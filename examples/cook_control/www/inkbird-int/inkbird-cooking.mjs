@@ -1,8 +1,8 @@
-import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta, formatTemperature, recordedPoint, pointLabel, foodPolicies, foodOperand, foodValue, foodCoverage} from './inkbird-cook-session.mjs?v=1.4.1';
-import {probeColor, probeFigure, dishGauge, cookTrendLane} from './inkbird-cook-visuals.mjs?v=1.4.1';
-import {presetGroups, presetName} from './inkbird-cook-presets.mjs?v=1.4.1';
-import {comparison, compareStyle} from './inkbird-cook-compare.mjs?v=1.4.1';
-import {prealarmControl, prealarmChoices, prealarmReady, writePrealarm} from './inkbird-cook-equipment.mjs?v=1.4.1';
+import {escape as e, displayTemperature, celsiusTemperature, displayTemperatureDelta, celsiusTemperatureDelta, formatTemperature, recordedPoint, pointLabel, foodPolicies, foodOperand, foodValue, foodCoverage} from './inkbird-cook-session.mjs?v=1.5.0';
+import {probeColor, probeFigure, dishGauge, cookTrendLane} from './inkbird-cook-visuals.mjs?v=1.5.0';
+import {presetGroups, presetName} from './inkbird-cook-presets.mjs?v=1.5.0';
+import {comparison, compareStyle} from './inkbird-cook-compare.mjs?v=1.5.0';
+import {prealarmControl, prealarmChoices, prealarmReady, writePrealarm} from './inkbird-cook-equipment.mjs?v=1.5.0';
 
 const draftKey = 'inkbird-cook-draft';
 const icon = name => '<ha-icon aria-hidden="true" icon="mdi:' + name + '"></ha-icon>';
