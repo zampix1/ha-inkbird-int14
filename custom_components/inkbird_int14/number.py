@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
@@ -164,6 +164,7 @@ class Int14DisplayLightNumber(Int14NumberBase):
 
 
 class Int14TargetHighNumber(Int14NumberBase):
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.FAHRENHEIT
     _attr_native_min_value = 32
     _attr_native_max_value = 572
@@ -178,7 +179,7 @@ class Int14TargetHighNumber(Int14NumberBase):
     @property
     def native_value(self):
         value = self.runtime.data.get(f"probe_{self.probe}_target_high_f_tenths")
-        if value in {None, 32766, 32767, 32768}:
+        if value is None or not self._attr_native_min_value * 10 <= value <= self._attr_native_max_value * 10:
             return None
         return value / 10
 

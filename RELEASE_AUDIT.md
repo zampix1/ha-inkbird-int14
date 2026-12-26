@@ -95,7 +95,7 @@ Stable `v0.2.11` retains the v0.2.10 thermometer runtime apart from version
 metadata. Its optional Cook Control 1.2.0 ZIP was withdrawn after the dashboard
 audit. Use the corrected 1.2.1 preview attached to `v0.2.12-rc.1`; installing
 that separate ZIP does not require the Bluetooth development branch.
-See [Cook Control validation](examples/cook_control/VALIDATION.md).
+See [Cook Control validation](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/VALIDATION.md).
 
 Prerelease `v0.2.11-beta.3` enabled continuous read-only GATT polling for
 INT-11I-B, following @tolixx's measurements in issue #9. Its decoder, entity
@@ -177,7 +177,7 @@ The `v0.2.8` presentation review on 2026-10-19 passed all 68 tests, Ruff formatt
 
 - Kept separate under `examples/cook_control`; the integration manifest advances to 0.2.10 for HACS release tracking. Domain, runtime code and model support are unchanged.
 - Exercised on HA 2026.10.4 during an INT-14-BW cook. Eight live channels and existing identities preserved; no device writes or HA restart.
-- Threshold-to-Echo/TV path physically confirmed. Actual five-minute reminders, Dismiss and cook-change cancellation checked in HA. See the [validation matrix](examples/cook_control/VALIDATION.md) for the precise boundary between physical tests and fixtures.
+- Threshold-to-Echo/TV path physically confirmed. Actual five-minute reminders, Dismiss and cook-change cancellation checked in HA. See the [validation matrix](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/VALIDATION.md) for the precise boundary between physical tests and fixtures.
 - Full local suite: 128 tests; dashboard Node checks, Ruff formatting/lint and compilation checked. Optional bundle has 12 allowlisted entries and byte-identical rebuilds.
 - Gitleaks and TruffleHog found no secrets. Detect-secrets' eight existing matches are `cloud_api_key` / `cloud_api_secret` constants and UI labels, not credentials. The new dashboard files contain no household IDs, hosts, credentials or captured diagnostics.
 - Screenshots contain only the thermometer views. MIT notices and the distinction between protocol work and dashboard design are retained.

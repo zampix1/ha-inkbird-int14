@@ -25,11 +25,11 @@ Use your **INT-14-BW and IHT-2PB thermometers together**. Each keeps its own foo
 
 **One station probe can watch both the food and the oven.** On the INT-14-BW, set the food target for the tip and an optional oven range for the exposed head. The cooking grid shows both readings and whether the oven is inside its range. On the [IHT-2PB](https://github.com/zampix1/ha-inkbird-iht2pb-local), use an external wired probe to measure oven air, not the fold-out tip. Each IHT probe gives one reading, not a food/oven pair.
 
-Choose **Food** or **Oven/BBQ only**. On INT-14S-BW and INT-12E-BW, one food target can notify on the first point to reach it or on the average of all four. The notification reports the coldest and hottest food points; the oven reading is separate. [Which option to use](examples/cook_control/README.md#which-reading-do-i-use).
+Choose **Food** or **Oven/BBQ only**. On INT-14S-BW and INT-12E-BW, one food target can notify on the first point to reach it or on the average of all four. The notification reports the coldest and hottest food points; the oven reading is separate. [Which option to use](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/README.md#which-reading-do-i-use).
 
 **Keep the cook, not just the current temperature.** Start a named session, then revisit its graph, target changes and alerts in History. Download readings as CSV or the full session as JSON. Archives stay in HA, independently of Recorder cleanup.
 
-**[Download Cook Control 1.4.1](https://github.com/zampix1/ha-inkbird-int14/releases/download/cook-control-v1.4.1/inkbird-cook-control-1.4.1.zip)** · [Install guide](examples/cook_control/README.md) · [Guida italiana](examples/cook_control/README.it.md). Choose when HA should give you a heads-up: for a 54 °C steak, enter 48 °C to be notified six degrees before the target. This does not change the thermometer's own alarm.
+**[Download Cook Control 1.5.0](https://github.com/zampix1/ha-inkbird-cook-control/releases/download/v1.5.0/inkbird-cook-control-1.5.0.zip)** · [Install guide](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/README.md) · [Guida italiana](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/README.it.md). Choose when HA should give you a heads-up: for a 54 °C steak, enter 48 °C to be notified six degrees before the target. This does not change the thermometer's own alarm.
 
 Start with working thermometer entities. The ZIP contains the optional Cook Control backend, YAML package and dashboard files; the cards do not need button-card, card-mod or mini-graph-card. **HACS installs the thermometer integration, not this separate bundle.** Keep your working driver and install just the Cook Control ZIP. The backend currently requires an administrator HA account.
 
@@ -37,7 +37,7 @@ Start with working thermometer entities. The ZIP contains the optional Cook Cont
 
 **Separate cooks from hardware.** Use Cooks (HA) for dishes, targets and HA alerts. The second tab stays dedicated to Physical thermometers, with stable probe names and the controls exposed by the driver. Presets, History and the settings gear are separate destinations.
 
-The [validation log](examples/cook_control/VALIDATION.md) distinguishes dashboard and backend tests from physical alarm and speaker checks.
+The [validation log](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/VALIDATION.md) distinguishes dashboard and backend tests from physical alarm and speaker checks.
 
 ## Find Your Model
 
@@ -63,6 +63,8 @@ Inkbird INT is in the **default HACS catalog**. No custom repository is needed.
 1. Search for **Inkbird INT** in HACS and download it. On Home Assistant 2026.11 or newer, open **Settings > Marketplace** instead: HACS is built in there, with the same catalog.
 2. Restart Home Assistant when no cook depends on it.
 3. Go to **Settings > Devices & services > Add integration**, choose **Inkbird INT** and select your exact model.
+
+**If HACS shows a `cook-control-*` version for Inkbird INT**, download driver **v0.2.13** or a later stable driver and restart Home Assistant. This restores °C/°F target controls. Do not remove your devices or reinstall Cook Control.
 
 Already installed? Update through HACS; keep your existing entry and pairing. Cook Control is a separate optional setup, not a replacement for the integration. Without HACS, use the [manual installation guide](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/configuration.md#manual-installation).
 
@@ -101,4 +103,4 @@ If this is useful in your home, you can help with a real-device report, a fix, a
 
 An independent community project, not affiliated with or endorsed by Inkbird. The repository remains `ha-inkbird-int14` and the integration domain remains `inkbird_int14`.
 
-Device communication and protocol handling are maintained here. Cook Control's visual base is adapted from Remco's MIT-licensed dashboard, with its design credits preserved. [Dashboard sources](https://github.com/zampix1/ha-inkbird-int14/blob/main/examples/cook_control/THIRD_PARTY_NOTICES.md) &middot; [BLE authentication and product photo credits](https://github.com/zampix1/ha-inkbird-int14/blob/main/THIRD_PARTY_NOTICES.md).
+Device communication and protocol handling are maintained here. Cook Control's visual base is adapted from Remco's MIT-licensed dashboard, with its design credits preserved. [Dashboard sources](https://github.com/zampix1/ha-inkbird-cook-control/blob/main/THIRD_PARTY_NOTICES.md) &middot; [BLE authentication and product photo credits](https://github.com/zampix1/ha-inkbird-int14/blob/main/THIRD_PARTY_NOTICES.md).

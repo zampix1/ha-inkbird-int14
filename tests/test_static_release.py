@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import py_compile
 import tempfile
 from pathlib import Path
@@ -24,6 +25,13 @@ def test_manifest_and_hacs_metadata() -> None:
     assert manifest["iot_class"] in {"local_polling", "local_push", "cloud_polling", "cloud_push"}
     assert manifest["version"]
     assert hacs["name"]
+    if os.getenv("GITHUB_REF_TYPE") == "tag":
+        assert os.environ["GITHUB_REF_NAME"] == "v" + manifest["version"]
+
+
+def test_cook_control_is_not_a_driver_release() -> None:
+    assert not list(ROOT.rglob("custom_components/inkbird_cook_control/manifest.json"))
+    assert not (ROOT / "examples/cook_control/build_bundle.py").exists()
 
 
 def test_component_python_syntax() -> None:

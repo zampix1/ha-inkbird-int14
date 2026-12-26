@@ -14,9 +14,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
       - name: Install test tools
         run: python -m pip install --upgrade pip pytest ruff pyyaml jinja2
       - name: Ruff lint
@@ -27,8 +24,3 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: pytest
-      - name: Optional Cook Control dashboard
-        run: |
-          node examples/cook_control/test_dashboard.mjs
-          node examples/cook_control/test_cooking_ui.mjs
-          node --test examples/cook_control/test_history.mjs

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.13
+
+- Restore the INT-14-BW target controls from #12 on the main release line
+  (#19). Controls follow Home Assistant's temperature unit or a per-entity
+  override. The native Fahrenheit protocol and stored targets are unchanged.
+  Out-of-range target readings are shown as unknown.
+- Include read-only INT-11S-B BLE support (#16). No new write controls.
+- [Cook Control](https://github.com/zampix1/ha-inkbird-cook-control) now has its own releases.
+  If HACS installed a `cook-control-*` tag as the driver, download v0.2.13
+  and restart Home Assistant. Keep the existing pairing and Cook Control setup.
+  Earlier Cook Control downloads stay available as historical pre-releases.
+
 ## Cook Control 1.4.1 - live cooking grid and oven status
 
 - Active dishes now use a responsive grid: four fit in a 2×2 layout and
