@@ -76,6 +76,12 @@ Optional cloud history is off by default, experimental and read-only. It covers 
 
 ## A Few Practical Limits
 
+- **Changed a target in the app while Home Assistant was disconnected?**
+  On INT-14-BW, Bluetooth polling now checks the station again even with
+  full snapshots disabled. If the current target is unknown, look for
+  **Probe N Last Valid High Target** under diagnostics. Its timestamp and
+  source tell you when it was seen. A saved target never arms an alarm.
+  [How the refresh works](https://github.com/zampix1/ha-inkbird-int14/blob/main/docs/configuration.md#int-14-bw-targets-and-settings).
 - **An adapter does not have to be an ESP32.** The USB/local Bluetooth adapter works too, provided it can reach the station.
 - **Battery percentages are not independent measurements.** A station can report 100% for a long time; quality diagnostics flag suspicious plateaus.
 - **Updates can arrive between polls.** INT-12E notifications are immediate; its configurable direct-read interval is a fallback. The station may close BLE sessions after about 30 seconds, and the integration reconnects.

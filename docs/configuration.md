@@ -94,6 +94,69 @@ the battery quality and suspect diagnostics; they are not proof that a
 probe is fully charged or docked. Unmapped charging/state fields remain
 unavailable rather than being guessed.
 
+## INT-14-BW targets and settings
+
+### Station target vs. last valid target
+
+**Probe N Target High Temperature** and **Probe N Target High Command**
+only show an active high bound from a valid station report in this run.
+They never use saved values. A target is a setting, not a continuous
+measurement: check `target_observed_at` (UTC) and `target_source` for the
+last local report. `target_status` distinguishes `not_read`, `station`,
+`invalid` and `unconfirmed` (a command is not a readback). A valid
+low-only setting does not have a high bound.
+
+**Probe N Last Valid High Target** is a separate, read-only diagnostic
+sensor. Enable **Probe N Last Valid Low Target** for the lower bound.
+Home Assistant converts their units normally. Both bounds always refer
+to the same report. See `last_valid_at` (UTC), `last_valid_source`,
+`last_valid_mode`, `last_valid_c` and `last_valid_f` in the attributes.
+These values are also available on the corresponding live target
+entities when the latest response cannot be decoded.
+
+- `ble_ff02` and `lan_dp122` through `lan_dp125` record local receipt time.
+  A timestamped cloud target, if supplied, is history only, uses the
+  original record date and cannot displace a newer observation. The
+  optional history poll still requests temperatures (DP109) only.
+- An invalid response does not erase the last good record or advance its
+  timestamp. For example, after a 90 °C report and then an invalid reply,
+  the high target and number are unknown; only the diagnostic retains
+  90 °C. With no valid record, the diagnostic is unknown too.
+- History starts empty. Home Assistant stores one report per probe and
+  configuration entry, checks the station address, and removes the store
+  on entry deletion. Restoring it does not send anything to the station,
+  skip the startup settings query, arm alarms or set Cook Control targets.
+
+### Catching settings changed in the app
+
+When Bluetooth polling is active, **Request BLE snapshot on connect**
+determines how the integration reads settings:
+
+- **On (default):** the existing full snapshot runs on each connection.
+- **Off:** the driver reads settings at startup and again in the first
+  confirmed polling session at least two minutes after the previous
+  attempt. It reads the unit, all four targets, display light, sound,
+  advance alerts and timers. This periodic check does not open an extra
+  connection, set the clock or write settings.
+
+The two paths do not run together. This option does not affect LAN polling.
+
+Only live FF02 notifications count as replies, not a cached value on
+the command characteristic. Missing replies get up to two retries at
+startup and one per subsequent round in the periodic mode. An unsupported
+target mode counts as a reply but not as a valid target.
+
+For example, if the app changes a target from 40 °C to 90 °C while HA
+is disconnected, the last local report can still show 40 °C until the
+next successful check. Two minutes is a minimum between refresh rounds,
+not a guaranteed delivery time. After a long outage there is one refresh,
+not a backlog. A missing reply does not refresh the observation time.
+
+In downloaded diagnostics, compare `int14_startup_settings` with
+`int14_settings_refresh` (available from the first periodic round).
+Check `missing_replies`, `unrecognized_target_modes` and the per-probe
+observation time before relying on a previously reported value.
+
 ## Local Controls And Services
 
 The INT-14-BW **Probe Target High Command** controls use Home Assistant's

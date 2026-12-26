@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.14
+
+- **INT-14-BW:** Pick up changes made in the Inkbird app while Home Assistant
+  was disconnected. When full snapshots on connect are off, the driver now
+  reads settings at startup and again in a normal Bluetooth session after
+  two minutes. It only retries missing replies, without reconnecting just
+  for a refresh or writing settings to the station.
+- Separate the current station target from the last valid high or low
+  target for each probe. History survives restarts and includes the time
+  and source of the reading. An invalid reply does not replace a good
+  record. A saved value or command acknowledgement never sets the live
+  temperature control.
+- Avoid treating cached Bluetooth data as a fresh target or a timer reply
+  as probe state. Diagnostics now separate missing replies from unsupported
+  target modes.
+- Update Inkbird INT in HACS and restart Home Assistant. Keep your existing
+  entry. No changes to Cook Control or INT-11S-B controls are required.
+
 ## 0.2.13
 
 - Restore the INT-14-BW target controls from #12 on the main release line

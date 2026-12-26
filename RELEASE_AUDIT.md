@@ -1,6 +1,6 @@
 # Release Audit
 
-Last reviewed: 2026-11-05
+Last reviewed: 2026-12-26
 
 ## Public Positioning
 
@@ -11,9 +11,23 @@ Last reviewed: 2026-11-05
 - Stable baseline: INT-14-BW
 - Community-validated read-only BLE: INT-14S-BW and INT-12E-BW
 - Experimental community GATT support: INT-11I-B
+- Read-only BLE support: INT-11S-B
 - Remaining profiles: cataloged only unless `docs/model_profiles.md` says otherwise
 
 The integration supports local BLE, local Tuya LAN where the model and DP map have been validated, and optional experimental read-only cloud history for DP109. It does not support live cloud control or cloud writes.
+
+## Inkbird INT 0.2.14
+
+- Driver-only update based on v0.2.13. No Cook Control package or new
+  INT-11S-B controls. The experimental Bluetooth session change is excluded.
+- Replayed both directions of an INT-14-BW target change with a real station
+  on a development build. The official app changed one probe while Home
+  Assistant was disconnected. Automatic reads recovered both values;
+  the other three targets and final alarm states were unchanged.
+- The public build keeps the v0.2.13 connection and authentication sequence.
+  Its tests simulate a 40 °C to 90 °C change between sessions and verify
+  the queries, storage, timestamps, retry limits and invalid responses.
+  The hardware run was not a test of the exact public build.
 
 ## Cook Control 1.2.1 Preview, 2026-11-05
 

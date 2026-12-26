@@ -26,6 +26,7 @@ def test_target_high_uses_ha_conversion_and_keeps_native_fahrenheit(native_f, wi
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
     runtime = SimpleNamespace(
         address="test-station",
+        target_history=None,
         data={
             "probe_1_target_high_f_tenths": wire_value,
             "probe_1_target_degree_code": "0a",

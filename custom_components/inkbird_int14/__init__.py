@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -8,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 
 from .cloud import build_cloud_history_config_from_sources
 from .const import (
@@ -432,6 +434,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
+def _target_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    return Store(hass, 1, f"{DOMAIN}.int14_targets.{entry.entry_id}", atomic_writes=True)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await _target_store(hass, entry).async_remove()
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     transport_mode = entry.options.get(
         CONF_TRANSPORT_MODE,
@@ -457,6 +467,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ble_poll_seconds=ble_poll_seconds,
     )
     runtime.set_model(entry.options.get(CONF_MODEL, entry.data.get(CONF_MODEL)))
+    if runtime.target_history is not None:
+        await runtime.target_history.async_load(_target_store(hass, entry), int(time.time()))
     runtime.request_init_on_connect = entry.options.get(
         CONF_REQUEST_INIT_ON_CONNECT,
         entry.data.get(CONF_REQUEST_INIT_ON_CONNECT, True),

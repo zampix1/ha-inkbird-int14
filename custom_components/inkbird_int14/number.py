@@ -178,15 +178,28 @@ class Int14TargetHighNumber(Int14NumberBase):
 
     @property
     def native_value(self):
+        history = self.runtime.target_history
+        if history is not None and (
+            not history.confirmed(self.probe) or self.runtime.data.get(f"probe_{self.probe}_target_mode") not in {"high", "range"}
+        ):
+            return None
         value = self.runtime.data.get(f"probe_{self.probe}_target_high_f_tenths")
         if value is None or not self._attr_native_min_value * 10 <= value <= self._attr_native_max_value * 10:
             return None
         return value / 10
 
+    @property
+    def extra_state_attributes(self):
+        history = self.runtime.target_history
+        return history.attributes(self.probe, "high") if history is not None else None
+
     async def async_set_native_value(self, value: float) -> None:
         degree_code = self.runtime.data.get(f"probe_{self.probe}_target_degree_code")
-        degree_index = DEGREE_CODE_TO_INDEX.get(str(degree_code).lower(), 0)
         food_index = self.runtime.data.get(f"probe_{self.probe}_target_food_index")
+        history = self.runtime.target_history
+        if history is not None and not history.confirmed(self.probe):
+            degree_code, food_index = None, None
+        degree_index = DEGREE_CODE_TO_INDEX.get(str(degree_code).lower(), 0)
         if food_index is None:
             food_index = -1
         await self.runtime.write_target_high(

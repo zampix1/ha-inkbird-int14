@@ -35,6 +35,7 @@ from .models import (
     MODEL_INT11S_B,
     MODEL_INT12_BW,
     MODEL_INT12E_BW,
+    MODEL_INT14_BW,
     MODEL_INT14S_BW,
     InkbirdIntModelProfile,
     model_profile,
@@ -70,6 +71,7 @@ from .protocol import (
     target_mode_after_threshold_write,
     timer_epoch_values_plausible,
 )
+from .target_history import TargetHistory
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,6 +79,23 @@ NOTIFY_UUIDS = {LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID}
 READ_ON_CONNECT_UUIDS = (LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID)
 BLE_DISCONNECT_CALLBACK_MODELS = {MODEL_INT11S_B, MODEL_INT12_BW}
 SESSION_SECONDS = 20
+INT14_STARTUP_ATTEMPTS = 3
+INT14_REFRESH_SECONDS = 120
+INT14_REFRESH_ATTEMPTS = 2
+# FF02 queries only. Keep the two batches within 18 bytes even when every
+# setting is missing. No clock sync, preset, alarm, mute or temperature writes.
+INT14_SETTINGS_QUERIES = (
+    {
+        "unit": b"\x01\x04",
+        **{f"target_{i}": bytes((2, 2, 1 << (i - 1))) for i in range(1, 5)},
+    },
+    {
+        "display": b"\x01\x06",
+        "sound": b"\x01\x0c",
+        "advance": b"\x01\x24",
+        **{f"timer_{i}": bytes((2, 0x26, 1 << (i - 1))) for i in range(1, 5)},
+    },
+)
 RECONNECT_DELAY_SECONDS = 25
 CONTINUOUS_GATT_RECONNECT_DELAY_SECONDS = 5
 BLE_SESSION_SETUP_TIMEOUT_SECONDS = 30
@@ -109,6 +128,7 @@ class Int14Runtime:
         self.hass = hass
         self.address = address
         self.profile: InkbirdIntModelProfile = model_profile(model)
+        self.target_history = TargetHistory(address) if self.profile.key == MODEL_INT14_BW else None
         self.transport_mode = transport_mode if transport_mode in TRANSPORT_MODES else TRANSPORT_MODE_AUTO
         self.cloud_history_config = cloud_history_config
         self.lan_config = lan_config
@@ -121,6 +141,12 @@ class Int14Runtime:
         self._lan_task: asyncio.Task | None = None
         self._client: BleakClient | None = None
         self._connection_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._settings_attempts = 0
+        self._settings_seen: dict[str, float] = {}
+        self._settings_due: float | None = None
+        self._settings_round = 0
+        self._settings_last_attempt: int | None = None
         self._lan_write_lock = asyncio.Lock()
         self._target_write_validation_lock = asyncio.Lock()
         self._mode_changed = asyncio.Event()
@@ -146,7 +172,10 @@ class Int14Runtime:
         return self.profile.display_name
 
     def set_model(self, model: str | None) -> None:
-        self.profile = model_profile(model)
+        profile = model_profile(model)
+        if self.profile.key != profile.key:
+            self.target_history = TargetHistory(self.address) if profile.key == MODEL_INT14_BW else None
+        self.profile = profile
         self.data["model"] = self.profile.app_model
         self.data["model_profile"] = self.profile.key
         self.data["model_support_status"] = self.profile.support_status
@@ -209,6 +238,8 @@ class Int14Runtime:
             await self._client.disconnect()
         self._client = None
         self._set_ble_connected(False)
+        if self.target_history is not None:
+            await self.target_history.async_flush()
 
     async def _run_cloud_history(self) -> None:
         config = self.cloud_history_config
@@ -231,7 +262,7 @@ class Int14Runtime:
                     self.data["direct_cloud_last_error"] = None
                     self.data["direct_cloud_history_available"] = bool(dps)
                     if dps:
-                        self.apply_cloud_dps(dps)
+                        self.apply_cloud_dps(dps, dateline=summary.get("dateline"))
                     else:
                         self._notify_listeners()
                 await asyncio.sleep(max(30, int(config.poll_seconds)))
@@ -304,6 +335,8 @@ class Int14Runtime:
                             await self._subscribe(client)
                         if self.request_init_on_connect:
                             await self._request_init_on_client(client)
+                        elif self.profile.key == MODEL_INT14_BW:
+                            await self._recover_int14_settings(client)
                         await self._listen(client)
                     finally:
                         try:
@@ -433,8 +466,104 @@ class Int14Runtime:
         await self._request_auth(client)
         await self._read_initial_values(client)
 
+    def _can_query_settings(self, client: BleakClient) -> bool:
+        return (
+            client is self._client
+            and client.is_connected
+            and self._auth_ack_event.is_set()
+            and self.data.get("ble_auth_ok") is True
+            and not self.data.get("last_ble_auth_error")
+        )
+
+    def _settings_status(self) -> None:
+        missing = [key for batch in INT14_SETTINGS_QUERIES for key in batch if key not in self._settings_seen]
+        status = {
+            "attempts": self._settings_attempts,
+            "missing_replies": missing,
+            "unrecognized_target_modes": {
+                str(i): self.data.get(f"probe_{i}_target_mode_code")
+                for i in range(1, 5)
+                if self.data.get(f"probe_{i}_target_mode") == "unknown"
+            },
+        }
+        if self._settings_round:
+            self.data["int14_settings_refresh"] = {
+                **status,
+                "round": self._settings_round,
+                "last_attempt_epoch_s": self._settings_last_attempt,
+            }
+        else:
+            self.data["int14_startup_settings"] = status
+
+    def _record_setting_reply(self, frame: dict[str, Any]) -> None:
+        # A reply is not necessarily a usable setting: inactive timers can
+        # contain zeroes and stations can return an unsupported target mode.
+        opcode = frame.get("opcode")
+        probe = frame.get("probe")
+        if opcode in ("02", "26") and probe in (1, 2, 3, 4) and frame.get("probe_mask") == f"{1 << (probe - 1):02x}":
+            prefix = "target" if opcode == "02" else "timer"
+            key = f"{prefix}_{probe}"
+        elif frame.get("unit") in ("C", "F"):
+            key = "unit"
+        elif frame.get("name") == "display_light_candidate":
+            key = "display"
+        elif frame.get("name") == "sound_candidate" and len(frame["payload_hex"]) == 2:
+            key = "sound"
+        elif frame.get("name") == "pre_alarm_candidate":
+            key = "advance"
+        else:
+            return
+        self._settings_seen[key] = time.monotonic()
+        self._settings_status()
+
+    async def _recover_int14_settings(self, client: BleakClient) -> None:
+        """Once per confirmed polling session, never from a control's ad hoc connection."""
+        if self.profile.key != MODEL_INT14_BW or not self._can_query_settings(client):
+            return
+        async with self._settings_lock:
+            if self.request_init_on_connect or not self.ble_enabled or not self._can_query_settings(client):
+                return
+            now = time.monotonic()
+            if self._settings_due is None:
+                self._settings_due = now + INT14_REFRESH_SECONDS
+            elif now >= self._settings_due:
+                # Coalesce a concurrent manual snapshot, never replay missed rounds.
+                cutoff = max(self._settings_due, now - CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
+                self._settings_seen = {key: when for key, when in self._settings_seen.items() if when >= cutoff}
+                self._settings_round += 1
+                self._settings_attempts = 0
+                self._settings_last_attempt = None
+                self._settings_due = now + INT14_REFRESH_SECONDS
+                self._settings_status()
+            limit = INT14_REFRESH_ATTEMPTS if self._settings_round else INT14_STARTUP_ATTEMPTS
+            if self._settings_attempts >= limit:
+                return
+            if all(key in self._settings_seen for batch in INT14_SETTINGS_QUERIES for key in batch):
+                return
+            self._settings_attempts += 1
+            self._settings_last_attempt = int(time.time())
+            self._settings_due = now + INT14_REFRESH_SECONDS
+            self._settings_status()
+            try:
+                async with asyncio.timeout(CONTINUOUS_GATT_READ_TIMEOUT_SECONDS):
+                    for batch in INT14_SETTINGS_QUERIES:
+                        chunk = b"".join(query for key, query in batch.items() if key not in self._settings_seen)
+                        if not chunk:
+                            continue
+                        if not self.ble_enabled or not self._can_query_settings(client):
+                            return
+                        if not await self._write_command(chunk):
+                            return
+                        await asyncio.sleep(0.3)
+            except TimeoutError:
+                # Keep listening; a delayed notification can satisfy a pending query.
+                _LOGGER.debug("INT-14-BW settings read timed out")
+
     async def _read_initial_values(self, client: BleakClient) -> None:
         uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else READ_ON_CONNECT_UUIDS
+        if self.profile.key == MODEL_INT14_BW:
+            # FF02 can echo a cached frame. Only live notifications count as settings replies.
+            uuids = (LIVE_UUID, STATE_UUID, BATTERY_UUID)
         await self._read_values(client, uuids)
 
     async def _read_values(self, client: BleakClient, uuids: tuple[str, ...]) -> None:
@@ -450,6 +579,11 @@ class Int14Runtime:
     async def request_init(self) -> None:
         client = self._client
         if client is not None and client.is_connected:
+            if self.profile.key == MODEL_INT14_BW:
+                async with self._settings_lock:
+                    if client is self._client and client.is_connected:
+                        await self._request_init_on_client(client)
+                return
             await self._request_init_on_client(client)
             return
         async with self._connection_lock:
@@ -1191,7 +1325,7 @@ class Int14Runtime:
                 self.data["last_lan_write_error"] = result.get("error")
                 self.data["last_lan_write_err"] = result.get("err")
                 if ok:
-                    self.apply_lan_dps(dps)
+                    self.apply_lan_dps(dps, command_echo=True)
                     if request_readback:
                         readback, summary = await self.hass.async_add_executor_job(fetch_lan_dps, self.lan_config)
                         self.data["local_lan_dp_count"] = summary.get("dps_count")
@@ -1327,6 +1461,11 @@ class Int14Runtime:
         return False
 
     async def _write_with_readback(self, payload: bytes, *, request_readback: bool) -> bool:
+        # Both the number and the direct BLE service use 09 01 <probe mask>.
+        # Invalidate before sending: the 0x02 report can arrive before the ACK.
+        if self.target_history is not None and len(payload) == 10 and payload[:2] == b"\x09\x01" and payload[2] in (1, 2, 4, 8):
+            self.target_history.unconfirmed(payload[2].bit_length())
+            self._notify_listeners()
         ok = await self._write_command(payload)
         if not ok:
             await asyncio.sleep(WRITE_RETRY_DELAY_SECONDS)
@@ -1354,18 +1493,28 @@ class Int14Runtime:
                 )
                 return False
 
-    def apply_cloud_dps(self, dps: dict[str, Any]) -> None:
+    def apply_cloud_dps(self, dps: dict[str, Any], *, dateline: object = None) -> None:
         parsed = parse_cloud_dps(dps)
         self.data["last_cloud_update_epoch_s"] = int(time.time())
         self.data["last_cloud_dp_keys"] = ",".join(parsed.get("dp_keys", []))
         self.data["cloud_available"] = True
         live_allowed = self.transport_mode == TRANSPORT_MODE_WIFI_CLOUD_ONLY or not self.data.get("ble_connected")
         for frame in parsed["frames"]:
+            if self.target_history is not None and frame.get("name") == "target_candidate":
+                try:
+                    sample = int(str(dateline))
+                except ValueError:
+                    continue
+                if sample >= 1_000_000_000_000:
+                    sample //= 1000
+                if not 0 < sample <= self.data["last_cloud_update_epoch_s"]:
+                    continue
+                frame["sample_epoch"] = sample
             self._apply_frame(frame, live_allowed=live_allowed)
         self._refresh_transport_state(notify=False)
         self._notify_listeners()
 
-    def apply_lan_dps(self, dps: dict[str, Any]) -> None:
+    def apply_lan_dps(self, dps: dict[str, Any], *, command_echo: bool = False) -> None:
         parsed = (
             parse_int14s_lan_dps(dps, self.profile.physical_probe_count) if self.profile.key == MODEL_INT14S_BW else parse_cloud_dps(dps)
         )
@@ -1396,6 +1545,10 @@ class Int14Runtime:
         live_allowed = self.transport_mode == TRANSPORT_MODE_WIFI_LAN_ONLY or not self.data.get("ble_connected")
         for frame in parsed["frames"]:
             transport = frame.get("transport")
+            if command_echo and self.target_history is not None and frame.get("name") == "target_candidate":
+                # Tuya accepted our command. Only the subsequent read can confirm it.
+                self.target_history.unconfirmed(frame["probe"])
+                continue
             if isinstance(transport, str) and transport.startswith("cloud_"):
                 frame = {**frame, "transport": "lan_" + transport.removeprefix("cloud_")}
             self._apply_frame(frame, live_allowed=live_allowed)
@@ -1430,6 +1583,9 @@ class Int14Runtime:
             parsed = {"raw_hex": raw.hex(), "frames": []}
         elif self.profile.key == MODEL_INT12_BW:
             parsed = parse_int12_ble_notification(raw, sender_text)
+        elif self.profile.key == MODEL_INT14_BW and "ff02" in sender_text:
+            # A single timer reply is 11 bytes, just like raw FF03 state.
+            parsed = parse_notification(raw, framed_only=True)
         else:
             parsed = parse_notification(raw)
         if self.profile.key in {MODEL_INT11S_B, MODEL_INT12E_BW, MODEL_INT14S_BW} and "ff01" in sender_text:
@@ -1470,7 +1626,13 @@ class Int14Runtime:
                 parsed["frames"].append({"name": "battery_candidate", "transport": "raw_2a19_int11i", "raw_hex": raw.hex(), **battery})
         self.data["last_raw_hex"] = parsed["raw_hex"]
         for frame in parsed["frames"]:
+            if self.profile.key == MODEL_INT14_BW and frame.get("name") == "target_candidate":
+                if "ff02" not in sender_text or len(frame["payload_hex"]) != 16:
+                    continue
+                frame["transport"] = "ble_ff02"
             self._apply_frame(frame, live_allowed=True)
+            if self.profile.key == MODEL_INT14_BW and "ff02" in sender_text:
+                self._record_setting_reply(frame)
         self._refresh_transport_state(notify=False)
         self._notify_listeners()
 
@@ -1538,7 +1700,13 @@ class Int14Runtime:
         elif frame.get("name") == "target_candidate":
             self.data["last_transport"] = frame.get("transport")
             idx = frame.get("probe")
-            if idx is not None and idx <= self.probe_count:
+            if idx is not None and 1 <= idx <= self.probe_count:
+                if self.profile.key == MODEL_INT14_BW:
+                    if frame.get("probe_mask") != f"{1 << (idx - 1):02x}":
+                        return
+                    self.target_history.observe(frame, int(time.time()))
+                    if frame["transport"].startswith("cloud_"):
+                        return  # History is not a current station report.
                 self.data[f"probe_{idx}_target_high_f_tenths"] = frame.get("target_high_f_tenths")
                 self.data[f"probe_{idx}_target_low_f_tenths"] = frame.get("target_low_f_tenths")
                 self.data[f"probe_{idx}_target_mode"] = frame.get("mode_name")

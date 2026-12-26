@@ -852,9 +852,10 @@ def parse_cloud_dps(dps: Mapping[str, Any]) -> dict[str, Any]:
             result["frames"].append({"name": "pre_alarm_candidate", "transport": "cloud_dp116", **pre_alarm})
 
     for dp_id, probe in {"122": 1, "123": 2, "124": 3, "125": 4}.items():
-        if dps.get(dp_id) is None:
+        value = dps.get(dp_id)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{14}", value):
             continue
-        target = parse_target_payload(bytes([1 << (probe - 1)]) + _cloud_hex(dps[dp_id]))
+        target = parse_target_payload(bytes([1 << (probe - 1)]) + bytes.fromhex(value))
         if target:
             result["frames"].append({"name": "target_candidate", "transport": f"cloud_dp{dp_id}", **target})
 

@@ -33,6 +33,8 @@ async def async_setup_entry(
             if runtime.profile.write_support != "not_supported":
                 entities.append(Int14TargetTempSensor(runtime, base_name, probe, "high"))
                 entities.append(Int14TargetTempSensor(runtime, base_name, probe, "low"))
+                if runtime.target_history is not None:
+                    entities.extend(LastValidTargetSensor(runtime, base_name, probe, kind) for kind in ("high", "low"))
                 entities.append(Int14DiagnosticValueSensor(runtime, base_name, probe, DIAGNOSTIC_DESCRIPTIONS["target_mode"]))
                 entities.append(Int14DiagnosticValueSensor(runtime, base_name, probe, DIAGNOSTIC_DESCRIPTIONS["target_food_index"]))
                 entities.append(Int14DiagnosticValueSensor(runtime, base_name, probe, DIAGNOSTIC_DESCRIPTIONS["target_degree_code"]))
@@ -147,6 +149,9 @@ class Int14TargetTempSensor(Int14SensorBase):
 
     @property
     def native_value(self):
+        history = self.runtime.target_history
+        if history is not None and not history.confirmed(self.probe):
+            return None
         mode = self.runtime.data.get(f"probe_{self.probe}_target_mode")
         if self.kind == "high" and mode not in {"high", "range"}:
             return None
@@ -156,6 +161,35 @@ class Int14TargetTempSensor(Int14SensorBase):
         if value in {None, 32766, 32767, 32768}:
             return None
         return value / 10
+
+    @property
+    def extra_state_attributes(self):
+        history = self.runtime.target_history
+        return history.attributes(self.probe, self.kind) if history is not None else None
+
+
+class LastValidTargetSensor(Int14SensorBase):
+    """Previous or latest valid observation, never a station control."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.FAHRENHEIT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, runtime, base_name: str, probe: int, kind: str) -> None:
+        super().__init__(runtime, base_name)
+        self.probe = probe
+        self.kind = kind
+        self._attr_unique_id = f"{runtime.address}_probe_{probe}_last_valid_{kind}"
+        self._attr_name = f"Probe {probe} Last Valid {kind.title()} Target"
+        self._attr_entity_registry_enabled_default = kind == "high"
+
+    @property
+    def native_value(self):
+        return self.runtime.target_history.value(self.probe, self.kind)
+
+    @property
+    def extra_state_attributes(self):
+        return {"historical": True, **self.runtime.target_history.last_attributes(self.probe, self.kind)}
 
 
 class Int14AdvanceValueSensor(Int14SensorBase):

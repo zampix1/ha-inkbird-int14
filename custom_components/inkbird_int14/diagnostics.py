@@ -61,6 +61,8 @@ RUNTIME_DIAGNOSTIC_KEYS = {
     "model",
     "model_profile",
     "model_support_status",
+    "int14_startup_settings",
+    "int14_settings_refresh",
     "int14s_lan_crc8_calculated",
     "int14s_lan_crc8_received",
     "int14s_lan_crc8_valid",

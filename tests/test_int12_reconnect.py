@@ -38,6 +38,7 @@ def _runtime(monkeypatch, model="int12_bw"):
         monkeypatch.setitem(sys.modules, name, module)
 
     namespace = runpy.run_path(str(COMPONENT / "const.py"))
+    namespace["TargetHistory"] = runpy.run_path(str(COMPONENT / "target_history.py"))["TargetHistory"]
     namespace.update(vars(models))
     namespace.update(
         asyncio=asyncio,

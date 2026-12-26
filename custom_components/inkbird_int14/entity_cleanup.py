@@ -90,6 +90,7 @@ PROBE_WRITE_SENSOR_KEYS = {
     "timer_start_epoch_s",
     "timer_end_epoch_s",
 }
+TARGET_HISTORY_KEYS = {"last_valid_high", "last_valid_low"}
 PROFILE_BUTTON_KEYS = {
     "request_snapshot",
     "capture_ble_diagnostics",
@@ -165,6 +166,7 @@ def _known_profile_unique_ids(address: str, max_probe_count: int) -> set[str]:
         unique_ids.update(f"{prefix}_{key}_temp" for key in KNOWN_TEMPERATURE_ENTITY_KEYS)
         unique_ids.update(f"{prefix}_{key}" for key in PROBE_PROTOCOL_STATE_KEYS)
         unique_ids.update(f"{prefix}_{key}" for key in PROBE_WRITE_SENSOR_KEYS)
+        unique_ids.update(f"{prefix}_{key}" for key in TARGET_HISTORY_KEYS)
         unique_ids.add(f"{prefix}_target_high_command")
         unique_ids.add(f"{prefix}_advance_command")
         for channel in KNOWN_TEMPERATURE_ENTITY_KEYS:
@@ -213,6 +215,8 @@ def expected_profile_unique_ids(address: str, profile: ModelProfileLike) -> set[
 
         if not writes_enabled:
             continue
+        if profile.key == "int14_bw":
+            unique_ids.update(f"{prefix}_{key}" for key in TARGET_HISTORY_KEYS)
         unique_ids.update(f"{prefix}_{key}" for key in PROBE_WRITE_SENSOR_KEYS)
         unique_ids.add(f"{prefix}_target_high_command")
         unique_ids.add(f"{prefix}_advance_command")
